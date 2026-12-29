@@ -80,11 +80,14 @@ final class AudioVoiceEngine: ObservableObject {
     private var consecutiveStandbyErrors = 0
     private var sessionToken = UUID()
 
-    // Voice-activity tracking to keep standby STT permanently fresh (zero hibernation lag)
+    // Voice-activity & media-playback tracking to keep standby STT permanently fresh (zero hibernation lag)
     private var standbyTaskStartedAt: Date = Date()
     private var lastStandbyVoiceActivity: Date = .distantPast
+    private var lastStandbyTranscriptChangeAt: Date = Date()
+    private var standbyTranscriptWordCount: Int = 0
     private var standbySawNonWakeText: Bool = false
     private var lastStandbyRMS: Float = 0.0
+    private var voiceProcessingActive: Bool = false
 
     private let settings = SiaSettings.shared
 
@@ -177,6 +180,8 @@ final class AudioVoiceEngine: ObservableObject {
         wakeMatchedPrefixNormalized = ""
         wakeMatchedCharCount = 0
         standbyTaskStartedAt = Date()
+        lastStandbyTranscriptChangeAt = Date()
+        standbyTranscriptWordCount = 0
         standbySawNonWakeText = false
         micStatusMessage = settings.instantNameWake
             ? "Listening for “Sia” or “\(settings.wakePhrase)”"
@@ -261,6 +266,29 @@ final class AudioVoiceEngine: ObservableObject {
         stopAudioEngineCompletely()
         audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
+
+        // Enable Apple's hardware Acoustic Echo Cancellation (VoiceProcessingIO) ONLY when using
+        // built-in MacBook mic + speakers (never on Bluetooth headphones, to preserve A2DP stereo!).
+        // This cancels YouTube/video speaker audio out of the mic so "Sia" / "Hey Sia" triggers reliably!
+        voiceProcessingActive = false
+        if CoreAudioVolume.isUsingBuiltInSpeakersAndMic() {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                if #available(macOS 14.0, *) {
+                    // Disable automatic VoiceProcessingIO ducking in standby so YouTube stays full volume
+                    // until Sia is actually summoned (AudioDuckingManager controls ducking cleanly).
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                }
+                voiceProcessingActive = true
+            } catch {
+                voiceProcessingActive = false
+            }
+        }
+
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -348,9 +376,11 @@ final class AudioVoiceEngine: ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // `.confirmation` in standby optimizes Apple's decoder for instant short wake names ("Sia" / "Hey Sia"),
-        // while `.search` in active mode handles full voice queries crisply.
-        request.taskHint = forStandby ? .confirmation : .search
+        // Use `.unspecified` in standby instead of `.confirmation`!
+        // `.confirmation` is tuned for a single isolated word and stalls/freezes when continuous
+        // background speech (like a YouTube video) plays, whereas `.unspecified` + contextualStrings
+        // keeps transcribing reliably even over playing videos!
+        request.taskHint = forStandby ? .unspecified : .search
         if recognizer.supportsOnDeviceRecognition && !forceCloudFallback {
             request.requiresOnDeviceRecognition = true
         }
@@ -359,16 +389,16 @@ final class AudioVoiceEngine: ObservableObject {
             request.contextualStrings = [
                 "Sia", "Hey Sia", "Hi Sia", "OK Sia", "Siya", "Hey Siya",
                 settings.wakePhrase, settings.coreWakeName,
-                "open", "play", "timer", "volume", "screenshot"
+                "open", "play", "search", "pause", "timer", "volume", "screenshot"
             ]
         } else {
             request.contextualStrings = [
                 "Sia", "Hey Sia", "Siya",
                 settings.wakePhrase, settings.coreWakeName,
-                "Google Chrome", "YouTube", "Safari", "Spotify", "WhatsApp",
-                "VS Code", "Notion", "Terminal", "Finder", "Notes", "Slack", "Discord",
+                "search on web", "search the web", "Google", "YouTube", "Google Chrome", "Safari",
+                "Spotify", "WhatsApp", "VS Code", "Notion", "Terminal", "Finder", "Notes", "Slack", "Discord",
                 "Documents", "Desktop", "Downloads", "Folder",
-                "timer", "remind me", "screenshot", "clipboard", "summarize",
+                "timer", "remind me", "screenshot", "clipboard", "summarize", "weather",
                 "brightness", "volume", "dark mode", "battery", "pause", "next track"
             ]
         }
@@ -387,7 +417,9 @@ final class AudioVoiceEngine: ObservableObject {
 
                 if let error {
                     let nsErr = error as NSError
-                    if !self.forceCloudFallback && (nsErr.code == 1101 || nsErr.code == 1110) {
+                    // IMPORTANT: Error 1110 is "No speech detected" (normal silence!) and 203/216 are normal cancel/retry.
+                    // Never disable on-device recognition for normal silence — only for genuine asset/on-device failures (1101/1107).
+                    if !self.forceCloudFallback && (nsErr.code == 1101 || nsErr.code == 1107) {
                         self.forceCloudFallback = true
                     }
                     if case .wakeWordStandby = self.mode {
@@ -408,29 +440,43 @@ final class AudioVoiceEngine: ObservableObject {
 
         if forStandby {
             standbyTaskStartedAt = Date()
+            lastStandbyTranscriptChangeAt = Date()
+            standbyTranscriptWordCount = 0
             standbyHealthTimer?.invalidate()
-            // Voice-activity-aware freshness monitor: silently recycles during quiet pauses
-            // so Apple's speech recognizer NEVER hibernates or gets bogged down by old room chatter!
+            // Voice-activity & media-aware freshness monitor:
+            // Keeps Apple's STT sharp even during continuous YouTube/video playback by recycling bloated
+            // or stalled non-wake buffers instead of letting them choke for 48 seconds!
             standbyHealthTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, case .wakeWordStandby = self.mode else { return }
                     let now = Date()
                     let taskAge = now.timeIntervalSince(self.standbyTaskStartedAt)
                     let quietFor = now.timeIntervalSince(self.lastStandbyVoiceActivity)
-                    let currentlyQuiet = self.lastStandbyRMS < 0.045 && quietFor >= 1.6
+                    let currentlyQuiet = self.lastStandbyRMS < 0.045 && quietFor >= 1.4
+                    let transcriptStaleFor = now.timeIntervalSince(self.lastStandbyTranscriptChangeAt)
 
                     // 1. Flush non-wake room chatter promptly once room goes quiet
                     if self.standbySawNonWakeText && currentlyQuiet {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 2. Keep silent standby task permanently warm (< 16s old) without ever interrupting speech
+                    // 2. During continuous video/YouTube playback, recycle before the buffer bloats & lags!
+                    if self.standbyTranscriptWordCount >= 22 && taskAge >= 5.0 {
+                        self.startWakeWordStandby()
+                        return
+                    }
+                    // 3. If audio is active (video playing) but STT stopped updating partials for 7s, refresh immediately!
+                    if self.standbySawNonWakeText && transcriptStaleFor >= 7.0 && taskAge >= 8.0 {
+                        self.startWakeWordStandby()
+                        return
+                    }
+                    // 4. Keep silent standby task permanently warm (< 16s old) without ever interrupting speech
                     if taskAge >= 16.0 && currentlyQuiet {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 3. Hard ceiling before Apple's 60s task timeout
-                    if taskAge >= 48.0 {
+                    // 5. Hard ceiling before Apple's 60s task timeout (shorter when background audio is active)
+                    if taskAge >= (self.standbySawNonWakeText ? 22.0 : 45.0) {
                         self.startWakeWordStandby()
                     }
                 }
@@ -465,9 +511,15 @@ final class AudioVoiceEngine: ObservableObject {
         switch mode {
         case .wakeWordStandby:
             let bestText = result.bestTranscription.formattedString
-            if !bestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmedBest = bestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedBest.isEmpty {
                 standbySawNonWakeText = true
-                lastHeardStandbySnippet = String(bestText.suffix(42))
+                let newWords = trimmedBest.split(separator: " ").count
+                if newWords != standbyTranscriptWordCount || String(trimmedBest.suffix(42)) != lastHeardStandbySnippet {
+                    lastStandbyTranscriptChangeAt = Date()
+                }
+                standbyTranscriptWordCount = newWords
+                lastHeardStandbySnippet = String(trimmedBest.suffix(42))
             }
 
             // 1. Check ALL transcription hypotheses (often hypothesis #2/#3 has "Sia" 300ms earlier!)
@@ -478,9 +530,9 @@ final class AudioVoiceEngine: ObservableObject {
                 }
             }
 
-            // 2. Check per-word `alternativeSubstrings` on the most recent spoken segments!
-            //    Apple frequently keeps "Sia"/"Siya" inside alternativeSubstrings even when bestTranscription guesses "see"/"siri"!
-            let recentSegments = Array(result.bestTranscription.segments.suffix(3))
+            // 2. Check per-word `alternativeSubstrings` on the most recent spoken segments (up to 8 so
+            //    fast speech or trailing background words never push "Sia" out of the window!)
+            let recentSegments = Array(result.bestTranscription.segments.suffix(8))
             for (idx, seg) in recentSegments.enumerated() {
                 let prevWord = idx > 0 ? recentSegments[idx - 1].substring.lowercased() : ""
                 let hasGreetingPrefix = ["hey", "hi", "ok", "okay", "hello", "yo"].contains(prevWord)
@@ -510,7 +562,7 @@ final class AudioVoiceEngine: ObservableObject {
                 if !wakeMatchedPrefixNormalized.isEmpty,
                    normalizedFull.hasPrefix(wakeMatchedPrefixNormalized) {
                     utterance = String(normalizedFull.dropFirst(wakeMatchedPrefixNormalized.count))
-                } else if let match = matchWakePhrase(in: text, preferLastOccurrence: false) {
+                } else if let match = matchWakePhrase(in: text, preferLastOccurrence: true) {
                     utterance = match.remainder
                 } else if text.count >= wakeMatchedCharCount {
                     utterance = String(text.dropFirst(wakeMatchedCharCount))
@@ -542,26 +594,43 @@ final class AudioVoiceEngine: ObservableObject {
         guard Date().timeIntervalSince(lastWakeTriggerDate) > 0.9 else { return }
         lastWakeTriggerDate = Date()
 
+        standbyHealthTimer?.invalidate()
+        standbyHealthTimer = nil
+        standbySawNonWakeText = false
+        standbyTranscriptWordCount = 0
+
+        let cleanRemainder = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If user just called "Sia" / "Hey Sia" with no trailing command yet, start a BRAND-NEW
+        // clean active recognition session after notifying coordinator (so volume ducks first and
+        // any prior YouTube/background speech in the standby buffer is completely flushed!).
+        if cleanRemainder.isEmpty {
+            teardownRecognitionOnly()
+            mode = .activeListening(pushToTalk: false)
+            isOneShotFromWake = false
+            liveTranscript = ""
+            currentActiveUtterance = ""
+            hasDetectedSpeech = false
+            onWakeWordDetected?(nil)
+            // Start fresh active STT right after volume duck ramp (~130ms) & wake chime finish
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                guard let self, case .activeListening(let ptt) = self.mode, !ptt else { return }
+                self.startActiveListening(pushToTalk: false)
+            }
+            return
+        }
+
+        // One-shot command ("Hey Sia open Spotify") — keep capturing smoothly!
         mode = .activeListening(pushToTalk: false)
         isOneShotFromWake = true
         wakeMatchedPrefixNormalized = match.prefixBeforeRemainder
         wakeMatchedCharCount = max(0, rawMatchedText.count - match.remainder.count)
-        standbyHealthTimer?.invalidate()
-        standbyHealthTimer = nil
-        standbySawNonWakeText = false
-
-        let cleanRemainder = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
         liveTranscript = cleanRemainder
         currentActiveUtterance = cleanRemainder
-        hasDetectedSpeech = !cleanRemainder.isEmpty
+        hasDetectedSpeech = true
 
-        onWakeWordDetected?(cleanRemainder.isEmpty ? nil : cleanRemainder)
-
-        if hasDetectedSpeech {
-            scheduleAdaptiveSilenceEndpoint(for: cleanRemainder)
-        } else {
-            scheduleNoSpeechTimeout()
-        }
+        onWakeWordDetected?(cleanRemainder)
+        scheduleAdaptiveSilenceEndpoint(for: cleanRemainder)
     }
 
     private func isDirectAlternativeWakeMatch(_ normWord: String, precededByGreeting: Bool) -> Bool {

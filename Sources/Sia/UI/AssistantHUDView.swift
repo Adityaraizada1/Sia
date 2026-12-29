@@ -75,6 +75,7 @@ struct AssistantHUDView: View {
     @State private var quickTypeText: String = ""
     @State private var isHoveringHUD: Bool = false
     @State private var justCopied: Bool = false
+    @State private var showAllWebResults: Bool = false
     @FocusState private var isInputFocused: Bool
     @FocusState private var isQuickTypeFocused: Bool
 
@@ -178,6 +179,9 @@ struct AssistantHUDView: View {
         }
         .onChange(of: isQuickTypeFocused) { _, focused in
             coordinator.setHUDInputFocused(focused)
+        }
+        .onChange(of: coordinator.latestEntry?.id) { _, _ in
+            showAllWebResults = false
         }
         .preferredColorScheme(.dark)
     }
@@ -460,9 +464,23 @@ struct AssistantHUDView: View {
                             Task { _ = await MacSystemInspector.shared.openApplication(named: appName) }
                         }
                     }
+
+                    if !entry.webResults.isEmpty {
+                        WebResultsWidget(
+                            results: entry.webResults,
+                            searchPageURL: entry.webSearchURL,
+                            showAll: showAllWebResults,
+                            onToggleExpand: {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                    showAllWebResults.toggle()
+                                }
+                                coordinator.updateExpandedHUDHeight(extraTall: showAllWebResults)
+                            }
+                        )
+                    }
                 }
             }
-            .frame(maxHeight: entry.snapshot != nil ? 280 : 160)
+            .frame(maxHeight: (entry.snapshot != nil || !entry.webResults.isEmpty) ? (showAllWebResults ? 360 : 280) : 165)
 
             // Active Timers Live Strip
             if !coordinator.productivity.activeTimers.isEmpty {
@@ -760,5 +778,145 @@ struct CleanSystemWidget: View {
                 .foregroundStyle(.white.opacity(0.56))
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Expandable Live Web Search Results Widget (Clickable Sources + Open in Browser)
+
+struct WebResultsWidget: View {
+    let results: [WebSearchResult]
+    let searchPageURL: String?
+    let showAll: Bool
+    let onToggleExpand: () -> Void
+
+    private var visibleResults: [WebSearchResult] {
+        showAll ? results : Array(results.prefix(3))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.34, green: 0.86, blue: 1.0))
+                Text("Web Results")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.82))
+                Text("· \(results.count)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.45))
+
+                Spacer()
+
+                if let urlStr = searchPageURL, let url = URL(string: urlStr) {
+                    Button(action: { NSWorkspace.shared.open(url) }) {
+                        HStack(spacing: 4) {
+                            Text("Open on Web")
+                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 0.42, green: 0.88, blue: 1.0))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.22, green: 0.78, blue: 1.0).opacity(0.14))
+                                .overlay(Capsule().strokeBorder(Color(red: 0.34, green: 0.86, blue: 1.0).opacity(0.28), lineWidth: 0.6))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open full web search in your browser")
+                }
+            }
+
+            VStack(spacing: 6) {
+                ForEach(visibleResults) { item in
+                    WebResultRow(item: item)
+                }
+            }
+
+            if results.count > 3 {
+                Button(action: onToggleExpand) {
+                    HStack(spacing: 5) {
+                        Text(showAll ? "Show fewer results" : "Expand all \(results.count) results")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                        Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.76))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
+    }
+}
+
+private struct WebResultRow: View {
+    let item: WebSearchResult
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: {
+            if let url = URL(string: item.url) {
+                NSWorkspace.shared.open(url)
+            }
+        }) {
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.96))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white.opacity(hovered ? 0.85 : 0.36))
+                }
+
+                HStack(spacing: 5) {
+                    Text(item.displayDomain)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(red: 0.42, green: 0.86, blue: 1.0).opacity(0.92))
+                        .lineLimit(1)
+                    if item.source != "Web" {
+                        Text("· \(item.source)")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.50))
+                    }
+                }
+
+                if !item.snippet.isEmpty {
+                    Text(item.snippet)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.white.opacity(hovered ? 0.14 : 0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.white.opacity(hovered ? 0.24 : 0.09), lineWidth: 0.6)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.14)) { hovered = h }
+        }
+        .help("Open \(item.displayDomain)")
     }
 }

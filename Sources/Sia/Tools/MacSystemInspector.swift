@@ -89,12 +89,24 @@ final class MacSystemInspector {
         "antigravity": "Antigravity"
     ]
 
+    private var cachedApps: [(name: String, url: URL)] = []
+    private var cachedAppsTimestamp: Date = .distantPast
+    private let appCacheLock = NSLock()
+
     private init() {}
 
     // MARK: - Real Installed macOS Application Discovery & Launching
 
-    /// Scans standard macOS Application folders so Sia can reliably find and open ANY installed app.
-    func discoverInstalledApps() -> [(name: String, url: URL)] {
+    /// Scans standard macOS Application folders (with 60s cache) so Sia can reliably find and open ANY installed app.
+    func discoverInstalledApps(forceRefresh: Bool = false) -> [(name: String, url: URL)] {
+        appCacheLock.lock()
+        if !forceRefresh, !cachedApps.isEmpty, Date().timeIntervalSince(cachedAppsTimestamp) < 60.0 {
+            let snapshot = cachedApps
+            appCacheLock.unlock()
+            return snapshot
+        }
+        appCacheLock.unlock()
+
         let fm = FileManager.default
         let searchRoots: [URL] = [
             URL(fileURLWithPath: "/Applications"),
@@ -131,7 +143,31 @@ final class MacSystemInspector {
                 }
             }
         }
+        appCacheLock.lock()
+        cachedApps = found
+        cachedAppsTimestamp = Date()
+        appCacheLock.unlock()
         return found
+    }
+
+    /// Returns true if `rawQuery` matches a standard macOS folder, known app alias, or installed `.app` bundle.
+    func canResolveAsAppOrFolder(named rawQuery: String) -> Bool {
+        let cleaned = rawQuery
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)\s+(app|application)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.split(separator: " ").count <= 4 else { return false }
+        let lower = cleaned.lowercased()
+        let folderKeys: Set<String> = [
+            "downloads", "download", "downloads folder", "desktop", "desktop folder",
+            "documents", "document", "documents folder", "pictures", "photos folder",
+            "pictures folder", "movies", "movies folder", "applications", "applications folder",
+            "apps folder", "home", "home folder"
+        ]
+        if folderKeys.contains(lower) { return true }
+        if appAliases[lower] != nil { return true }
+        return findApplicationURL(matching: cleaned) != nil
     }
 
     func findApplicationURL(matching rawQuery: String) -> (name: String, url: URL)? {
@@ -634,18 +670,33 @@ final class MacSystemInspector {
         switch action.lowercased() {
         case "set_volume":
             let level = max(0, min(100, Int(value ?? "50") ?? 50))
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume \(level)"])
+            Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
+            if !CoreAudioVolume.setOutputVolume(Float(level) / 100.0) {
+                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume \(level)"])
+            }
             return "Set your volume to \(level) percent."
         case "volume_up":
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) + 15)"])
+            Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
+            if let cur = CoreAudioVolume.getOutputVolume() {
+                CoreAudioVolume.setOutputVolume(min(1.0, cur + 0.15))
+            } else {
+                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) + 15)"])
+            }
             return "Turned the volume up."
         case "volume_down":
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) - 15)"])
+            Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
+            if let cur = CoreAudioVolume.getOutputVolume() {
+                CoreAudioVolume.setOutputVolume(max(0.0, cur - 0.15))
+            } else {
+                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) - 15)"])
+            }
             return "Turned the volume down."
         case "mute":
+            Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
             _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume with output muted"])
             return "Muted your audio."
         case "unmute":
+            Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
             _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume without output muted"])
             return "Unmuted your audio."
         case "toggle_dark_mode":
@@ -921,7 +972,7 @@ final class MacSystemInspector {
         }
 
         // 2. Unit conversions: "convert 100 km to miles", "32 celsius to fahrenheit", "70 kg in lbs"
-        let convPattern = #"(?:convert\s+|what(?:'s| is)\s+)?(-?\d+(?:\.\d+)?)\s*(°?c|celsius|°?f|fahrenheit|km|kilometers?|mi|miles?|kg|kilograms?|lbs?|pounds?|cm|centimeters?|in|inch|inches|ft|feet|foot|m|meters?|gb|gigabytes?|mb|megabytes?)\s+(?:to|in|into)\s+(°?c|celsius|°?f|fahrenheit|km|kilometers?|mi|miles?|kg|kilograms?|lbs?|pounds?|cm|centimeters?|in|inch|inches|ft|feet|foot|m|meters?|gb|gigabytes?|mb|megabytes?)"#
+        let convPattern = #"(?:^|\b)(?:convert\s+|what(?:'s| is)\s+)?(-?\d+(?:\.\d+)?)\s*(°?c|celsius|°?f|fahrenheit|km|kilometers?|mi|miles?|kg|kilograms?|lbs?|pounds?|cm|centimeters?|inch|inches|ft|feet|foot|meters?|gb|gigabytes?|mb|megabytes?)\b\s+(?:to|in|into)\s+(°?c|celsius|°?f|fahrenheit|km|kilometers?|mi|miles?|kg|kilograms?|lbs?|pounds?|cm|centimeters?|inch|inches|ft|feet|foot|meters?|gb|gigabytes?|mb|megabytes?)\b"#
         if let regex = try? NSRegularExpression(pattern: convPattern),
            let m = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
            let rVal = Range(m.range(at: 1), in: lower),
@@ -936,6 +987,7 @@ final class MacSystemInspector {
         }
 
         // 3. Spoken or symbolic arithmetic: "what is 245 times 18", "1200 / 15", "48 plus 73"
+        // Uses a 100% crash-safe pure-Swift recursive-descent parser (never NSExpression which can throw ObjC exceptions!)
         var expr = lower
         expr = expr.replacingOccurrences(of: #"^(?:what(?:'s| is)|calculate|compute|how much is)\s+"#, with: "", options: .regularExpression)
         expr = expr.replacingOccurrences(of: " multiplied by ", with: " * ")
@@ -945,33 +997,15 @@ final class MacSystemInspector {
         expr = expr.replacingOccurrences(of: " over ", with: " / ")
         expr = expr.replacingOccurrences(of: " plus ", with: " + ")
         expr = expr.replacingOccurrences(of: " minus ", with: " - ")
-        expr = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        expr = expr.replacingOccurrences(of: " to the power of ", with: " ^ ")
+        expr = expr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "=")))
 
-        let strictMathPattern = #"^[\d\.\s\(\)\+\-\*\/]+$"#
+        let strictMathPattern = #"^[\d\.\s\(\)\+\-\*\/\^]+$"#
         if expr.range(of: strictMathPattern, options: .regularExpression) != nil,
-           expr.rangeOfCharacter(from: CharacterSet(charactersIn: "+-*/")) != nil,
+           expr.rangeOfCharacter(from: CharacterSet(charactersIn: "+-*/^")) != nil,
            expr.rangeOfCharacter(from: .decimalDigits) != nil {
-            // Convert integer literals to floating point so 5/2 = 2.5 instead of 2
-            let floatExpr = expr.replacingOccurrences(
-                of: #"(?<![\d\.])(\d+)(?![\d\.])"#,
-                with: "$1.0",
-                options: .regularExpression
-            )
-            // Safely validate balanced parentheses before NSExpression
-            var depth = 0
-            var balanced = true
-            for ch in floatExpr {
-                if ch == "(" { depth += 1 }
-                else if ch == ")" { depth -= 1; if depth < 0 { balanced = false; break } }
-            }
-            if balanced && depth == 0 {
-                let nsExpr = NSExpression(format: floatExpr)
-                if let num = nsExpr.expressionValue(with: nil, context: nil) as? NSNumber {
-                    let v = num.doubleValue
-                    if v.isFinite {
-                        return "That equals \(formatNum(v))."
-                    }
-                }
+            if let val = SafeMathEvaluator.evaluate(expr), val.isFinite {
+                return "That equals \(formatNum(val))."
             }
         }
 
@@ -1223,7 +1257,8 @@ final class MacSystemInspector {
 
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        // Send stderr to nullDevice so an unread stderr pipe buffer can NEVER fill and deadlock!
+        proc.standardError = FileHandle.nullDevice
 
         do {
             try proc.run()
@@ -1233,5 +1268,103 @@ final class MacSystemInspector {
         } catch {
             return ("", -1)
         }
+    }
+}
+
+// MARK: - Crash-Safe Pure-Swift Arithmetic Evaluator (Replaces Unsafe NSExpression)
+
+private struct SafeMathEvaluator {
+    private let chars: [Character]
+    private var idx: Int = 0
+
+    static func evaluate(_ input: String) -> Double? {
+        var parser = SafeMathEvaluator(chars: Array(input.filter { !$0.isWhitespace }))
+        guard let value = parser.parseExpression(), parser.idx == parser.chars.count, value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    private mutating func parseExpression() -> Double? {
+        guard var left = parseTerm() else { return nil }
+        while idx < chars.count {
+            let op = chars[idx]
+            if op == "+" || op == "-" {
+                idx += 1
+                guard let right = parseTerm() else { return nil }
+                left = (op == "+") ? (left + right) : (left - right)
+            } else {
+                break
+            }
+        }
+        return left
+    }
+
+    private mutating func parseTerm() -> Double? {
+        guard var left = parsePower() else { return nil }
+        while idx < chars.count {
+            let op = chars[idx]
+            if op == "*" || op == "/" {
+                idx += 1
+                guard let right = parsePower() else { return nil }
+                if op == "/" {
+                    guard abs(right) > 1e-12 else { return nil }
+                    left /= right
+                } else {
+                    left *= right
+                }
+            } else {
+                break
+            }
+        }
+        return left
+    }
+
+    private mutating func parsePower() -> Double? {
+        guard let base = parseUnary() else { return nil }
+        if idx < chars.count && chars[idx] == "^" {
+            idx += 1
+            guard let exp = parsePower() else { return nil }
+            return pow(base, exp)
+        }
+        return base
+    }
+
+    private mutating func parseUnary() -> Double? {
+        if idx < chars.count && chars[idx] == "+" {
+            idx += 1
+            return parseUnary()
+        }
+        if idx < chars.count && chars[idx] == "-" {
+            idx += 1
+            guard let v = parseUnary() else { return nil }
+            return -v
+        }
+        return parsePrimary()
+    }
+
+    private mutating func parsePrimary() -> Double? {
+        guard idx < chars.count else { return nil }
+        if chars[idx] == "(" {
+            idx += 1
+            guard let inner = parseExpression(), idx < chars.count, chars[idx] == ")" else { return nil }
+            idx += 1
+            return inner
+        }
+        let start = idx
+        var sawDot = false
+        while idx < chars.count {
+            let c = chars[idx]
+            if c.isNumber {
+                idx += 1
+            } else if c == "." && !sawDot {
+                sawDot = true
+                idx += 1
+            } else {
+                break
+            }
+        }
+        guard idx > start else { return nil }
+        return Double(String(chars[start..<idx]))
     }
 }

@@ -22,6 +22,8 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("Speech"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),

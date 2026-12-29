@@ -8,6 +8,12 @@ No cloud API keys required. Everything — speech recognition, AI reasoning, Mac
 
 ## Features
 
+- **Live Web Search & Grounded Answers**:
+  - Say *"Sia, search on web for ..."*, *"Search the web for ..."*, or ask about live news, weather, prices, or current events.
+  - Fetches live web results (DuckDuckGo, Google News RSS, Wikipedia, Open-Meteo weather), synthesizes a concise factual spoken summary, and displays **expandable, clickable web result cards** plus a one-click **Open on Web** button inside the HUD.
+- **Smart Video & Media Volume Ducking + Echo Cancellation**:
+  - Enables hardware Acoustic Echo Cancellation (AEC) on built-in MacBook mic + speakers and media-aware STT buffer recycling so calling *"Sia"* responds even while a YouTube video or music is playing.
+  - Automatically lowers playing video/media/system volume when Sia appears, and smoothly restores the exact original volume when Sia finishes or disappears if you stay silent.
 - **First-Try Instant Wake (`"Sia"` or `"Hey Sia"`)**:
   - Automatically adapts to your Mac's native English locale (`en_IN`, `en_US`, `en_GB`, etc.).
   - Inspects multiple speech hypotheses and per-word `alternativeSubstrings` with word-boundary safety so calling `"Sia"` or `"Hey Sia"` responds on the first try without false triggers.
@@ -100,6 +106,7 @@ On first launch, Sia's onboarding sheet guides you through enabling three macOS 
 
 | Category | Try Saying |
 | :--- | :--- |
+| **Web Search** | *"Sia, search on web for SpaceX Starship launch"* · *"What's the weather in Tokyo?"* |
 | **Apps & Web** | *"Sia, open Google Chrome and play lo-fi beats on YouTube"* |
 | **Compound Actions** | *"Sia, open Spotify and set volume to 50 percent"* |
 | **Timers & Reminders** | *"Sia, remind me in 10 minutes to take a break"* |
@@ -123,7 +130,8 @@ Sia/
 │   │   ├── SiaCoordinator.swift       # Central orchestrator (wake, streaming AI, TTS, timers, HUD)
 │   │   └── PermissionsManager.swift   # Microphone, Speech & Accessibility permission manager
 │   ├── Audio/
-│   │   ├── AudioVoiceEngine.swift     # Locale-aware STT, instant wake spotting, adaptive endpointing
+│   │   ├── AudioDuckingManager.swift  # Smooth CoreAudio & media player volume ducking/restore
+│   │   ├── AudioVoiceEngine.swift     # Locale-aware STT, AEC, instant wake spotting & endpointing
 │   │   ├── VoiceSynthesizer.swift     # Pipelined Kokoro-82M streaming TTS + system fallback
 │   │   └── SoundFX.swift              # Pre-warmed procedural chimes (< 5ms latency)
 │   ├── Brain/
@@ -136,7 +144,8 @@ Sia/
 │   ├── Shaders/
 │   │   └── MetalOrbView.swift         # 60fps Metal domain-warped liquid cloud sphere
 │   ├── Tools/
-│   │   ├── MacSystemInspector.swift   # App launching, browser/YouTube, media, files, telemetry, math
+│   │   ├── MacSystemInspector.swift   # App launching, browser/YouTube, media, files, telemetry, safe math
+│   │   ├── WebSearchService.swift     # Multi-source live web search, news RSS, Wikipedia & weather
 │   │   └── SiaProductivityStore.swift # Native countdown timers, notifications & persistent notes
 │   └── UI/
 │       ├── AssistantHUDView.swift     # Liquid Glass floating pill, quick type & response card

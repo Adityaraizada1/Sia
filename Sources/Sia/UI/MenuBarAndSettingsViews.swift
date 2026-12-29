@@ -390,6 +390,8 @@ struct SettingsView: View {
                     }
                 ))
 
+                Toggle("Auto-lower YouTube & video volume when summoned", isOn: $settings.autoDuckMedia)
+
                 TextField("Wake Phrase", text: $settings.wakePhrase)
                     .textFieldStyle(.roundedBorder)
                 HStack(spacing: 6) {
@@ -533,6 +535,13 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+
+            Section("Live Web Search & Accuracy") {
+                Toggle("Automatic live web search (news, weather, real-time facts)", isOn: $settings.autoWebSearch)
+                Text("Ask “search on web for ...” anytime, or let Sia automatically check live web sources for current events, weather, and facts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Conversation Memory") {

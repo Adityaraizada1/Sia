@@ -208,7 +208,6 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
         queueDriverTask?.cancel()
         queueDriverTask = Task { [weak self] in
             guard let self else { return }
-            var hadAnyAudio = false
 
             while true {
                 guard !Task.isCancelled, self.speechGeneration == generation else { return }
@@ -226,7 +225,6 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
                 let wavData = await synthTask.value
 
                 guard !Task.isCancelled, self.speechGeneration == generation else { return }
-                hadAnyAudio = true
 
                 if let wavData {
                     self.neuralEngineReady = true
@@ -241,11 +239,7 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
             self.stopMetering()
             self.isSpeaking = false
             self.isPlayingSentence = false
-            if hadAnyAudio || !self.settings.speakResponses {
-                self.onFinishedSpeaking?()
-            } else {
-                self.onFinishedSpeaking?()
-            }
+            self.onFinishedSpeaking?()
         }
     }
 
@@ -385,6 +379,12 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
     // MARK: - Delegates
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        audioPlayer = nil
+        isPlayingSentence = false
+        resumePlaybackContinuationIfNeeded()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         audioPlayer = nil
         isPlayingSentence = false
         resumePlaybackContinuationIfNeeded()

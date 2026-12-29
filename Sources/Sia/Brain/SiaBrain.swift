@@ -6,6 +6,8 @@ struct BrainResponse {
     let toolsUsed: [String]
     let actionBadges: [String]
     let snapshot: MacSystemSnapshot?
+    let webResults: [WebSearchResult]
+    let webSearchURL: String?
     let usedOfflineFallback: Bool
     let alreadyStreamedSpeech: Bool
 
@@ -14,6 +16,8 @@ struct BrainResponse {
         toolsUsed: [String] = [],
         actionBadges: [String] = [],
         snapshot: MacSystemSnapshot? = nil,
+        webResults: [WebSearchResult] = [],
+        webSearchURL: String? = nil,
         usedOfflineFallback: Bool = false,
         alreadyStreamedSpeech: Bool = false
     ) {
@@ -21,16 +25,18 @@ struct BrainResponse {
         self.toolsUsed = toolsUsed
         self.actionBadges = actionBadges
         self.snapshot = snapshot
+        self.webResults = webResults
+        self.webSearchURL = webSearchURL
         self.usedOfflineFallback = usedOfflineFallback
         self.alreadyStreamedSpeech = alreadyStreamedSpeech
     }
 }
 
-/// Sia's Hybrid Action-First + Context-Aware Streaming Local AI Brain:
-/// 1. Executes deterministic Mac actions & compound chains instantaneously (zero LLM wait, works even offline):
-///    Apps, Websites, YouTube auto-play, Timers/Reminders, Quick Notes, Screenshots, Media, Brightness,
-///    Volume, Dark Mode, Window Controls, Spotlight File Search, Folders/Files, Battery/Storage/Network, Instant Math.
-/// 2. Streams open-ended & clipboard/context-aware AI responses live from local Ollama with sentence-level TTS hooks!
+/// Sia's Hybrid Action-First + Live Web Search + Context-Aware Streaming Local AI Brain:
+/// 1. Executes deterministic Mac actions & compound chains instantaneously (with strict anti-hijack guards).
+/// 2. Live Web Search (`WebSearchService`): handles explicit "search on web" queries AND automatic real-time
+///    grounding for weather, news, prices, current events, and factual lookups to eliminate false answers!
+/// 3. Streams grounded & conversational AI responses live from local Ollama with sentence-level TTS hooks!
 @MainActor
 final class SiaBrain: ObservableObject {
     @Published var ollamaOnline: Bool = false
@@ -39,26 +45,38 @@ final class SiaBrain: ObservableObject {
     @Published var statusSummary: String = "Checking Ollama..."
 
     private var history: [OllamaChatMessage] = []
-    private let maxHistoryMessages = 12
+    private let maxHistoryMessages = 8
+    private var lastConversationTurnAt: Date = .distantPast
     private var hasWarmedModel = false
 
     private let settings = SiaSettings.shared
     private let inspector = MacSystemInspector.shared
+    private let webSearch = WebSearchService.shared
     private let productivity = SiaProductivityStore.shared
     private let client = OllamaClient.shared
 
-    private func buildSystemPrompt() -> String {
+    private func buildSystemPrompt(groundedWithWeb: Bool = false) -> String {
         let now = inspector.currentDateTimeSummary()
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+        let groundingRule = groundedWithWeb
+            ? """
+            - You have been given LIVE WEB SEARCH RESULTS below. Base your answer STRICTLY on those search results and today's date.
+            - Never invent facts, numbers, dates, names, or prices that are not supported by the search results.
+            - Synthesize a clear, direct, accurate answer in 2 to 3 concise spoken sentences, mentioning the key source naturally when helpful.
+            """
+            : """
+            - Be strictly accurate and truthful. Never guess or fabricate specific dates, statistics, live prices, recent news, or current officeholders.
+            - If you are not sure about a fact or need up-to-date info, say so briefly and honestly instead of giving a false answer.
+            """
         return """
-        You are Sia, a warm, sharp, effortless personal AI assistant living natively on the user's MacBook.
+        You are Sia, a warm, sharp, deeply accurate personal AI assistant living natively on the user's MacBook.
         Current date and time: \(now).
         User's currently focused app: \(frontApp).
         Rules:
-        - Respond naturally, warmly, and concisely (usually 1 to 3 crisp sentences unless the user asks for detail), because your replies are spoken aloud in a natural human voice.
+        - Respond naturally, clearly, and concisely (usually 1 to 3 crisp sentences unless the user asks for detail), because your replies are spoken aloud in a natural human voice.
         - Never use markdown syntax like **bold**, bullet points, headers, or backticks — write clean, natural spoken English.
-        - When given clipboard content or live Mac telemetry, address it directly and insightfully without filler.
-        - If you don't know real-time external news or live prices, say so briefly and honestly.
+        - When given clipboard content or live Mac telemetry, address it directly and accurately without filler.
+        \(groundingRule)
         """
     }
 
@@ -186,6 +204,20 @@ final class SiaBrain: ObservableObject {
         [
             "type": "function",
             "function": [
+                "name": "web_search",
+                "description": "Searches the live web for real-time news, facts, weather, prices, people, events, or any up-to-date information.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "Clean search query."]
+                    ],
+                    "required": ["query"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
                 "name": "inspect_mac_tasks",
                 "description": "Inspects live running apps, CPU, RAM, battery, background processes, and local dev servers.",
                 "parameters": ["type": "object", "properties": [:], "required": []]
@@ -229,34 +261,50 @@ final class SiaBrain: ObservableObject {
         history.removeAll()
     }
 
-    // MARK: - Main Query Pipeline (Action-First + Streaming AI!)
+    // MARK: - Main Query Pipeline (Action-First + Live Web Search + Streaming AI!)
 
     func process(
         userPrompt: String,
         onStatusUpdate: @escaping (String) -> Void,
-        onPartialReply: ((String, [String], MacSystemSnapshot?) -> Void)? = nil,
+        onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)? = nil,
         onCompleteSentence: ((String) -> Void)? = nil
     ) async -> BrainResponse {
         onStatusUpdate("Thinking")
 
+        // Reset stale conversation context after 6 minutes so old unrelated topics never cause false answers
+        if Date().timeIntervalSince(lastConversationTurnAt) > 360 {
+            history.removeAll()
+        }
+
         // STEP 1: Compound / Chained Action Check (e.g., "open Spotify and turn volume to 60")
         if let chained = await tryCompoundMacActions(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
-            appendToHistory(user: userPrompt, assistant: chained.reply)
             return chained
         }
 
-        // STEP 2: Single Deterministic Mac Action Router (Instant, 100% reliable!)
+        // STEP 2: Single Deterministic Mac Action Router (Instant, 100% reliable, anti-hijack guarded!)
         if let directAction = await tryDeterministicMacAction(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
-            appendToHistory(user: userPrompt, assistant: directAction.reply)
             return directAction
         }
 
-        // STEP 3: Check Ollama status for conversational, clipboard, and analytical requests
+        // STEP 3: Explicit Web Search Request ("search on web ...", "google ...", "look up ...")
+        if let explicitSearch = extractExplicitWebSearch(from: userPrompt) {
+            return await handleLiveWebSearch(
+                originalPrompt: userPrompt,
+                searchQuery: explicitSearch.query,
+                alsoOpenInBrowser: explicitSearch.explicitBrowser,
+                preferNews: false,
+                onStatusUpdate: onStatusUpdate,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            )
+        }
+
+        // STEP 4: Check Ollama status for conversational, web-grounded, clipboard, and analytical requests
         if !ollamaOnline || activeModelName.isEmpty {
             await refreshOllamaStatus()
         }
 
-        // STEP 4: Genuine Mac System Telemetry Queries (tightly scoped — no false positives!)
+        // STEP 5: Genuine Mac System Telemetry Queries (tightly scoped — no false positives!)
         if looksLikeSystemQuery(userPrompt) || looksLikeRecentWorkQuery(userPrompt) {
             onStatusUpdate("Checking your Mac")
             let snap = await Task.detached(priority: .userInitiated) {
@@ -275,8 +323,11 @@ final class SiaBrain: ObservableObject {
                 if let streamed = await streamOllamaReply(
                     model: model,
                     messages: messages,
+                    temperature: 0.2,
                     actionBadges: ["Mac Status"],
                     snapshot: snap,
+                    webResults: [],
+                    webSearchURL: nil,
                     onPartialReply: onPartialReply,
                     onCompleteSentence: onCompleteSentence
                 ) {
@@ -303,7 +354,7 @@ final class SiaBrain: ObservableObject {
             )
         }
 
-        // STEP 5: Clipboard-Aware AI Requests ("summarize what I copied", "fix grammar in my clipboard")
+        // STEP 6: Clipboard-Aware AI Requests ("summarize what I copied", "fix grammar in my clipboard")
         var augmentedPrompt = userPrompt
         var extraBadges: [String] = []
         let wantsClipboardCopy = userPrompt.lowercased().contains("copy it") || userPrompt.lowercased().contains("put it in my clipboard")
@@ -319,9 +370,35 @@ final class SiaBrain: ObservableObject {
             }
         }
 
-        // STEP 6: Open-ended AI conversation via Local Ollama (with real-time streaming!)
+        // STEP 7: Automatic Live Web Grounding for real-time/factual/news/weather queries (prevents false answers!)
+        if extraBadges.isEmpty && settings.autoWebSearch && shouldAutoSearchWeb(for: userPrompt) {
+            let cleanQuery = cleanWebQueryFromQuestion(userPrompt)
+            return await handleLiveWebSearch(
+                originalPrompt: userPrompt,
+                searchQuery: cleanQuery,
+                alsoOpenInBrowser: nil,
+                preferNews: looksLikeNewsQuery(userPrompt),
+                onStatusUpdate: onStatusUpdate,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            )
+        }
+
+        // STEP 8: Open-ended AI conversation via Local Ollama (with real-time streaming!)
         guard ollamaOnline, !activeModelName.isEmpty else {
-            let msg = "I can open apps, play YouTube, set timers, take notes, capture screenshots, control volume or brightness, and check your Mac. Start Ollama with a local model anytime for open-ended AI conversation."
+            // If Ollama is offline and user asked a factual question, automatically search the live web!
+            if settings.autoWebSearch && looksLikeInformationalQuestion(userPrompt.lowercased()) {
+                return await handleLiveWebSearch(
+                    originalPrompt: userPrompt,
+                    searchQuery: cleanWebQueryFromQuestion(userPrompt),
+                    alsoOpenInBrowser: nil,
+                    preferNews: false,
+                    onStatusUpdate: onStatusUpdate,
+                    onPartialReply: onPartialReply,
+                    onCompleteSentence: onCompleteSentence
+                )
+            }
+            let msg = "I can search the web, open apps, play YouTube, set timers, take notes, capture screenshots, control volume or brightness, and check your Mac. Start Ollama with a local model anytime for open-ended AI conversation."
             return BrainResponse(reply: msg, usedOfflineFallback: true)
         }
 
@@ -340,8 +417,11 @@ final class SiaBrain: ObservableObject {
             if let streamed = await streamOllamaReply(
                 model: model,
                 messages: workingMessages,
+                temperature: 0.25,
                 actionBadges: extraBadges,
                 snapshot: nil,
+                webResults: [],
+                webSearchURL: nil,
                 onPartialReply: onPartialReply,
                 onCompleteSentence: onCompleteSentence
             ) {
@@ -359,12 +439,13 @@ final class SiaBrain: ObservableObject {
                 )
             }
             ollamaOnline = false
-            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands still work anytime.", usedOfflineFallback: true)
+            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands and web search still work anytime.", usedOfflineFallback: true)
         }
 
         // Tool-calling path for 7B+ models when prompt might invoke a tool
         var toolsUsed: [String] = []
         var capturedSnapshot: MacSystemSnapshot? = nil
+        var capturedWebBundle: WebSearchBundle? = nil
 
         do {
             for _ in 0..<2 {
@@ -372,7 +453,8 @@ final class SiaBrain: ObservableObject {
                     baseURL: settings.ollamaURL,
                     model: model,
                     messages: workingMessages,
-                    tools: toolDefinitions
+                    tools: toolDefinitions,
+                    temperature: 0.2
                 )
                 workingMessages.append(assistantMsg)
 
@@ -385,23 +467,35 @@ final class SiaBrain: ObservableObject {
                             name: name,
                             args: args,
                             onStatusUpdate: onStatusUpdate,
-                            capturedSnapshot: &capturedSnapshot
+                            capturedSnapshot: &capturedSnapshot,
+                            capturedWebBundle: &capturedWebBundle
                         )
+                        if name == "web_search" { extraBadges.append("Web Search") }
                         workingMessages.append(OllamaChatMessage(role: "tool", content: result))
                     }
                     onStatusUpdate("Finishing up")
                 } else {
                     let reply = cleanReply(assistantMsg.content)
                     appendToHistory(user: userPrompt, assistant: reply)
-                    return BrainResponse(reply: reply, toolsUsed: toolsUsed, actionBadges: extraBadges, snapshot: capturedSnapshot)
+                    return BrainResponse(
+                        reply: reply,
+                        toolsUsed: toolsUsed,
+                        actionBadges: extraBadges,
+                        snapshot: capturedSnapshot,
+                        webResults: capturedWebBundle?.results ?? [],
+                        webSearchURL: capturedWebBundle?.searchPageURL
+                    )
                 }
             }
 
             if let streamed = await streamOllamaReply(
                 model: model,
                 messages: workingMessages,
+                temperature: 0.2,
                 actionBadges: extraBadges,
                 snapshot: capturedSnapshot,
+                webResults: capturedWebBundle?.results ?? [],
+                webSearchURL: capturedWebBundle?.searchPageURL,
                 onPartialReply: onPartialReply,
                 onCompleteSentence: onCompleteSentence
             ) {
@@ -411,16 +505,28 @@ final class SiaBrain: ObservableObject {
                     toolsUsed: toolsUsed,
                     actionBadges: extraBadges,
                     snapshot: capturedSnapshot,
+                    webResults: capturedWebBundle?.results ?? [],
+                    webSearchURL: capturedWebBundle?.searchPageURL,
                     alreadyStreamedSpeech: onCompleteSentence != nil
                 )
             }
-            return BrainResponse(reply: "Done.", toolsUsed: toolsUsed, snapshot: capturedSnapshot)
+            return BrainResponse(
+                reply: capturedWebBundle.map { webSearch.buildNativeAnswer(from: $0) } ?? "Done.",
+                toolsUsed: toolsUsed,
+                actionBadges: extraBadges,
+                snapshot: capturedSnapshot,
+                webResults: capturedWebBundle?.results ?? [],
+                webSearchURL: capturedWebBundle?.searchPageURL
+            )
         } catch OllamaError.toolsNotSupported {
             if let streamed = await streamOllamaReply(
                 model: model,
                 messages: workingMessages,
+                temperature: 0.25,
                 actionBadges: extraBadges,
                 snapshot: nil,
+                webResults: [],
+                webSearchURL: nil,
                 onPartialReply: onPartialReply,
                 onCompleteSentence: onCompleteSentence
             ) {
@@ -430,8 +536,107 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: "I had trouble reaching Ollama just now. Please try again.", usedOfflineFallback: true)
         } catch {
             ollamaOnline = false
-            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands still work anytime.", usedOfflineFallback: true)
+            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands and web search still work anytime.", usedOfflineFallback: true)
         }
+    }
+
+    // MARK: - Live Web Search + Grounded Synthesis Pipeline
+
+    private func handleLiveWebSearch(
+        originalPrompt: String,
+        searchQuery: String,
+        alsoOpenInBrowser: String?,
+        preferNews: Bool,
+        onStatusUpdate: @escaping (String) -> Void,
+        onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)?,
+        onCompleteSentence: ((String) -> Void)?
+    ) async -> BrainResponse {
+        onStatusUpdate("Searching the web")
+        let bundle = await webSearch.search(query: searchQuery, preferNews: preferNews)
+
+        // If the user explicitly asked to open the search in Chrome/Safari/etc., open it too!
+        if let browser = alsoOpenInBrowser {
+            _ = await inspector.openInBrowser(browserName: browser, webSearch: searchQuery)
+        }
+
+        var badges = ["Web Search"]
+        if let firstSource = bundle.results.first?.source, firstSource == "Live Weather" {
+            badges = ["Live Weather"]
+        } else if let browser = alsoOpenInBrowser {
+            badges.append("Opened in \(browser)")
+        }
+
+        // Fast-path for live weather: already exact, clean, and human-spoken!
+        if bundle.results.first?.source == "Live Weather", let exactWeather = bundle.instantAnswer {
+            appendToHistory(user: originalPrompt, assistant: exactWeather)
+            return BrainResponse(
+                reply: exactWeather,
+                toolsUsed: ["web_search"],
+                actionBadges: badges,
+                webResults: bundle.results,
+                webSearchURL: bundle.searchPageURL
+            )
+        }
+
+        // Check Ollama to synthesize a sharp, natural spoken summary strictly grounded in the live web results
+        if !ollamaOnline || activeModelName.isEmpty {
+            await refreshOllamaStatus()
+        }
+
+        if ollamaOnline, !activeModelName.isEmpty, (!bundle.results.isEmpty || bundle.instantAnswer != nil) {
+            let model = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName
+            activeModelName = model
+            onStatusUpdate("Reading results")
+
+            let webContext = webSearch.formatForLLM(bundle)
+            let groundedUserMsg = """
+            User request: \(originalPrompt)
+
+            \(webContext)
+
+            Answer the user's request concisely and accurately using ONLY the live web search results above. Do not guess or invent facts not present in the results.
+            """
+
+            let messages: [OllamaChatMessage] = [
+                OllamaChatMessage(role: "system", content: buildSystemPrompt(groundedWithWeb: true)),
+                OllamaChatMessage(role: "user", content: groundedUserMsg)
+            ]
+
+            if let streamed = await streamOllamaReply(
+                model: model,
+                messages: messages,
+                temperature: 0.15,
+                actionBadges: badges,
+                snapshot: nil,
+                webResults: bundle.results,
+                webSearchURL: bundle.searchPageURL,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            ) {
+                appendToHistory(user: originalPrompt, assistant: streamed)
+                return BrainResponse(
+                    reply: streamed,
+                    toolsUsed: ["web_search"],
+                    actionBadges: badges,
+                    webResults: bundle.results,
+                    webSearchURL: bundle.searchPageURL,
+                    usedOfflineFallback: false,
+                    alreadyStreamedSpeech: onCompleteSentence != nil
+                )
+            }
+        }
+
+        // Native zero-LLM fallback directly from live web results!
+        let nativeReply = webSearch.buildNativeAnswer(from: bundle)
+        appendToHistory(user: originalPrompt, assistant: nativeReply)
+        return BrainResponse(
+            reply: nativeReply,
+            toolsUsed: ["web_search"],
+            actionBadges: badges,
+            webResults: bundle.results,
+            webSearchURL: bundle.searchPageURL,
+            usedOfflineFallback: !ollamaOnline
+        )
     }
 
     // MARK: - Streaming Token & Sentence Pipeline
@@ -439,9 +644,12 @@ final class SiaBrain: ObservableObject {
     private func streamOllamaReply(
         model: String,
         messages: [OllamaChatMessage],
+        temperature: Double = 0.25,
         actionBadges: [String],
         snapshot: MacSystemSnapshot?,
-        onPartialReply: ((String, [String], MacSystemSnapshot?) -> Void)?,
+        webResults: [WebSearchResult],
+        webSearchURL: String?,
+        onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)?,
         onCompleteSentence: ((String) -> Void)?
     ) async -> String? {
         var accumulated = ""
@@ -451,12 +659,13 @@ final class SiaBrain: ObservableObject {
             let final = try await client.chatStream(
                 baseURL: settings.ollamaURL,
                 model: model,
-                messages: messages
+                messages: messages,
+                temperature: temperature
             ) { delta in
                 await MainActor.run {
                     accumulated += delta
                     sentenceBuffer += delta
-                    onPartialReply?(accumulated, actionBadges, snapshot)
+                    onPartialReply?(accumulated, actionBadges, snapshot, webResults, webSearchURL)
 
                     if let onCompleteSentence {
                         // Emit complete sentences to Kokoro-82M as soon as sentence punctuation arrives!
@@ -565,6 +774,7 @@ final class SiaBrain: ObservableObject {
     ) async -> BrainResponse? {
         let stripped = stripConversationalLeadIn(prompt)
         let lower = stripped.lowercased()
+        let isQuestion = looksLikeInformationalQuestion(lower)
 
         // 1. Timers & Reminders ("set a timer for 5 minutes", "remind me in 10 minutes to stretch")
         if let timerResp = handleTimerAction(stripped: stripped, lower: lower, onStatusUpdate: onStatusUpdate) {
@@ -581,33 +791,33 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: mathReply, toolsUsed: ["calculator"], actionBadges: ["Calculated"])
         }
 
-        // 4. Screenshot ("take a screenshot", "capture my screen")
-        if lower.contains("screenshot") || lower.contains("screen shot") || lower.contains("capture screen") || lower.contains("capture my screen") {
+        // 4. Screenshot ("take a screenshot", "capture my screen") — never hijack "how do I take a screenshot?"
+        if !isQuestion && (lower.contains("screenshot") || lower.contains("screen shot") || lower.contains("capture screen") || lower.contains("capture my screen")) {
             onStatusUpdate("Capturing screen")
             let res = inspector.takeScreenshot()
             return BrainResponse(reply: res, toolsUsed: ["screenshot"], actionBadges: ["Screenshot Saved"])
         }
 
         // 5. Media Controls (Spotify / Apple Music / Chrome video)
-        if lower == "pause" || lower == "pause music" || lower == "pause song" || lower == "pause playback" || lower == "pause video" || lower == "stop music" {
+        if lower == "pause" || lower == "pause music" || lower == "pause song" || lower == "pause playback" || lower == "pause video" || lower == "pause the video" || lower == "stop music" {
             let res = inspector.controlMedia(action: "pause")
             return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Paused"])
         }
-        if lower == "play music" || lower == "resume music" || lower == "resume playback" || lower == "resume song" || lower == "unpause" {
+        if lower == "play music" || lower == "resume music" || lower == "resume playback" || lower == "resume song" || lower == "resume video" || lower == "resume the video" || lower == "unpause" {
             let res = inspector.controlMedia(action: "play")
             return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Playing"])
         }
-        if lower.contains("next track") || lower.contains("next song") || lower.contains("skip song") || lower.contains("skip track") {
+        if !isQuestion && (lower.contains("next track") || lower.contains("next song") || lower.contains("skip song") || lower.contains("skip track")) {
             let res = inspector.controlMedia(action: "next")
             return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Next Track"])
         }
-        if lower.contains("previous track") || lower.contains("previous song") || lower.contains("last song") {
+        if !isQuestion && (lower.contains("previous track") || lower.contains("previous song") || lower.contains("last song")) {
             let res = inspector.controlMedia(action: "previous")
             return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Previous Track"])
         }
 
-        // 6. Brightness Controls
-        if lower.contains("brightness") || lower.contains("brighter") || lower.contains("dim screen") || lower.contains("dim the screen") || lower.contains("dim display") {
+        // 6. Brightness Controls — guarded against "what is the brightness of the sun?"
+        if !isQuestion && (lower.contains("brightness") || lower.contains("brighter") || lower.contains("dim screen") || lower.contains("dim the screen") || lower.contains("dim display")) {
             if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("dim") {
                 let res = inspector.controlBrightness(direction: "down")
                 return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Down"])
@@ -618,37 +828,40 @@ final class SiaBrain: ObservableObject {
         }
 
         // 7. Window & Power Controls
-        if lower.contains("minimize window") || lower == "minimize" || lower.contains("minimize this") {
-            let res = inspector.controlWindowOrSystem(action: "minimize_window")
-            return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"])
-        }
-        if lower.contains("show desktop") || lower.contains("hide all windows") || lower.contains("clear my screen") {
-            let res = inspector.controlWindowOrSystem(action: "show_desktop")
-            return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Desktop"])
-        }
-        if lower.contains("lock screen") || lower.contains("lock my mac") || lower.contains("lock my laptop") {
-            let res = inspector.controlWindowOrSystem(action: "lock_screen")
-            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Screen Locked"])
-        }
-        if lower.contains("sleep display") || lower.contains("turn off screen") || lower.contains("turn off the screen") {
-            let res = inspector.controlWindowOrSystem(action: "sleep_display")
-            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Display Sleep"])
-        }
-        if lower.contains("empty trash") || lower.contains("empty the trash") || lower.contains("clear trash") {
-            let res = inspector.controlWindowOrSystem(action: "empty_trash")
-            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Trash Emptied"])
+        if !isQuestion {
+            if lower.contains("minimize window") || lower == "minimize" || lower.contains("minimize this") {
+                let res = inspector.controlWindowOrSystem(action: "minimize_window")
+                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"])
+            }
+            if lower.contains("show desktop") || lower.contains("hide all windows") || lower.contains("clear my screen") {
+                let res = inspector.controlWindowOrSystem(action: "show_desktop")
+                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Desktop"])
+            }
+            if lower.contains("lock screen") || lower.contains("lock my mac") || lower.contains("lock my laptop") {
+                let res = inspector.controlWindowOrSystem(action: "lock_screen")
+                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Screen Locked"])
+            }
+            if lower.contains("sleep display") || lower.contains("turn off screen") || lower.contains("turn off the screen") {
+                let res = inspector.controlWindowOrSystem(action: "sleep_display")
+                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Display Sleep"])
+            }
+            if lower.contains("empty trash") || lower.contains("empty the trash") || lower.contains("clear trash") {
+                let res = inspector.controlWindowOrSystem(action: "empty_trash")
+                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Trash Emptied"])
+            }
         }
 
-        // 8. Quick Hardware Queries (Instant, zero-overhead!)
-        if (lower.contains("battery") || lower.contains("charge level")) && !lower.contains("running") && !lower.contains("tasks") {
+        // 8. Quick Hardware Queries (Tightly scoped — never hijack "why is my battery draining fast?")
+        if (lower.contains("battery percentage") || lower.contains("battery level") || lower.contains("charge level") || lower.contains("my battery") || lower == "battery" || lower.contains("how much battery")) &&
+            !lower.contains("running") && !lower.contains("tasks") && !lower.contains("why") && !lower.contains("drain") && !lower.contains("fix") && !lower.contains("health") {
             let res = inspector.quickBatterySummary()
             return BrainResponse(reply: res, toolsUsed: ["battery"], actionBadges: ["Battery"])
         }
-        if (lower.contains("disk space") || lower.contains("storage left") || lower.contains("much storage") || lower.contains("free space")) && !lower.contains("running") {
+        if (lower.contains("disk space") || lower.contains("storage left") || lower.contains("much storage") || lower.contains("free space")) && !lower.contains("running") && !lower.contains("why") {
             let res = inspector.quickStorageSummary()
             return BrainResponse(reply: res, toolsUsed: ["storage"], actionBadges: ["Storage"])
         }
-        if lower.contains("ip address") || lower.contains("my ip") {
+        if lower == "my ip" || lower == "ip address" || lower.contains("what is my ip") || lower.contains("what's my ip") || lower.contains("check my ip") {
             let res = inspector.quickNetworkSummary()
             return BrainResponse(reply: res, toolsUsed: ["network"], actionBadges: ["Network"])
         }
@@ -661,8 +874,8 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: res, toolsUsed: ["search_files"], actionBadges: ["Spotlight Search"])
         }
 
-        // 10. Create a folder ("create a folder called Projects in Documents")
-        if (lower.contains("create") || lower.contains("make") || lower.contains("new ")) && lower.contains("folder") {
+        // 10. Create a folder ("create a folder called Projects in Documents") — never hijack "how to create a folder"
+        if !isQuestion && (lower.hasPrefix("create ") || lower.hasPrefix("make ") || lower.hasPrefix("new ")) && lower.contains("folder") {
             let location = detectLocation(in: lower)
             let folderName = extractEntityName(from: stripped, kind: .folder) ?? defaultTimestampName(prefix: "New Folder")
             onStatusUpdate("Creating \(folderName)")
@@ -671,7 +884,7 @@ final class SiaBrain: ObservableObject {
         }
 
         // 11. Create a file or document ("create a file called todo.txt on Desktop saying ...")
-        if (lower.contains("create") || lower.contains("make") || lower.contains("write")) &&
+        if !isQuestion && (lower.hasPrefix("create ") || lower.hasPrefix("make ") || lower.hasPrefix("write ")) &&
             (lower.contains("file") || lower.contains("text document")) &&
             !lower.contains("folder") {
             let location = detectLocation(in: lower)
@@ -682,9 +895,13 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: res, toolsUsed: ["create_file"], actionBadges: ["File · \(fileName)"])
         }
 
-        // 12. YouTube & Browser playback ("open Google Chrome and play ... on YouTube" / "play ... on YouTube")
+        // 12. YouTube & Browser playback — ONLY for explicit playback/open intents (never "who owns YouTube?")
         let browser = detectBrowser(in: lower)
-        if lower.contains("youtube") || (lower.contains("play ") && (lower.contains("video") || lower.contains("song") || browser != nil)) {
+        let explicitYouTubeIntent = !isQuestion && (
+            (lower.contains("youtube") && (lower.contains("open") || lower.contains("play") || lower.contains("watch") || lower.contains("search") || lower == "youtube")) ||
+            (lower.hasPrefix("play ") && (lower.contains("video") || lower.contains("song") || browser != nil))
+        )
+        if explicitYouTubeIntent {
             let ytQuery = extractYouTubeQuery(from: stripped)
             let targetBrowser = browser ?? "Google Chrome"
             if let ytQuery, !ytQuery.isEmpty {
@@ -710,31 +927,18 @@ final class SiaBrain: ObservableObject {
             }
         }
 
-        // 13. Web search in Chrome/Safari ("search for X in Chrome" / "google X")
-        if lower.hasPrefix("search ") || lower.hasPrefix("google ") || (browser != nil && lower.contains("search ")) {
-            let query = stripped
-                .replacingOccurrences(of: #"(?i)^.*?(search for|search|google)\s+"#, with: "", options: .regularExpression)
-                .replacingOccurrences(of: #"(?i)\s+(in|on)\s+(google chrome|chrome|safari|arc|brave|google)$"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            if !query.isEmpty {
-                let targetBrowser = browser ?? "Google Chrome"
-                onStatusUpdate("Searching in \(targetBrowser)")
-                let res = await inspector.openInBrowser(browserName: targetBrowser, webSearch: query)
-                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Web Search"])
-            }
-        }
-
-        // 14. Open explicit URL or domain ("open github.com", "go to notion.so", "open https://...")
-        if let domainURL = extractExplicitURLOrDomain(from: stripped), (lower.contains("open ") || lower.contains("go to ") || lower.contains("visit ")) {
+        // 13. Open explicit URL or domain ("open github.com", "go to notion.so", "open https://...")
+        if !isQuestion, let domainURL = extractExplicitURLOrDomain(from: stripped),
+           (lower.hasPrefix("open ") || lower.hasPrefix("go to ") || lower.hasPrefix("visit ")) {
             let targetBrowser = browser ?? "Google Chrome"
             onStatusUpdate("Opening \(domainURL)")
             let res = await inspector.openInBrowser(browserName: targetBrowser, url: domainURL)
             return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(domainURL)"])
         }
 
-        // 15. Open a known website in Chrome/Safari
+        // 14. Open a known website in Chrome/Safari (prefix-guarded so "open source on GitHub" never triggers!)
         let knownSites = ["gmail", "github", "netflix", "chatgpt", "claude", "perplexity", "instagram", "linkedin", "reddit", "twitter", "wikipedia", "amazon"]
-        if (lower.contains("open ") || lower.contains("go to ")) && !lower.contains("desktop"),
+        if !isQuestion && (lower.hasPrefix("open ") || lower.hasPrefix("go to ") || lower.hasPrefix("visit ")) && !lower.contains("desktop"),
            let site = knownSites.first(where: { lower.contains($0) }) {
             if site == "chatgpt" && browser == nil && inspector.findApplicationURL(matching: "ChatGPT") != nil {
                 onStatusUpdate("Opening ChatGPT")
@@ -752,54 +956,70 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(site.capitalized)"])
         }
 
-        // 16. Close / quit app
-        if let targetApp = extractAppTarget(from: stripped, verbs: ["close", "quit", "exit", "kill"]) {
+        // 15. Close / quit app
+        if !isQuestion, let targetApp = extractAppTarget(from: stripped, verbs: ["close", "quit", "exit", "kill"]),
+           targetApp.split(separator: " ").count <= 4 {
             onStatusUpdate("Closing \(targetApp)")
             let res = inspector.quitApplication(named: targetApp)
             return BrainResponse(reply: res, toolsUsed: ["quit_application"], actionBadges: ["Closed \(targetApp)"])
         }
 
-        // 17. Open standard Finder folder OR launch/focus ANY installed app
-        if let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
+        // 16. Open standard Finder folder OR launch/focus ANY installed app
+        // Guarded so "show me the weather" or "start explaining AI" NEVER gets misrouted as a fake app!
+        if !isQuestion, let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
+            let isAmbiguousVerb = lower.hasPrefix("show ") || lower.hasPrefix("start ")
             let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
             if let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
                 return BrainResponse(reply: folderRes, toolsUsed: ["open_folder"], actionBadges: ["Finder · \(cleanedTarget.capitalized)"])
             }
-            if !target.lowercased().hasPrefix("the file") {
-                onStatusUpdate("Opening \(target)")
-                let res = await inspector.openApplication(named: target)
-                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened \(target)"])
+            let targetWords = cleanedTarget.split(separator: " ").count
+            let isValidApp = inspector.canResolveAsAppOrFolder(named: cleanedTarget)
+            if !target.lowercased().hasPrefix("the file") && targetWords <= 4 && (!isAmbiguousVerb || isValidApp) {
+                // For `open <X>` where X is unknown and looks like a phrase, only report missing app if clearly an app launch
+                if isValidApp || lower.hasPrefix("launch ") || lower.hasPrefix("switch to ") || (lower.hasPrefix("open ") && targetWords <= 2) {
+                    onStatusUpdate("Opening \(target)")
+                    let res = await inspector.openApplication(named: target)
+                    return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened \(target)"])
+                }
             }
         }
 
-        // 18. System settings (Volume, Mute, Dark Mode)
-        if lower.contains("dark mode") || lower.contains("light mode") {
-            let res = inspector.controlSetting(action: "toggle_dark_mode", value: nil)
-            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Appearance Toggled"])
-        }
-        if lower.contains("mute") && !lower.contains("unmute") {
-            let res = inspector.controlSetting(action: "mute", value: nil)
-            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Muted"])
-        }
-        if lower.contains("unmute") {
-            let res = inspector.controlSetting(action: "unmute", value: nil)
-            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"])
-        }
-        if lower.contains("volume") {
-            if let pct = extractNumber(from: lower) {
-                let res = inspector.controlSetting(action: "set_volume", value: "\(pct)")
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"])
-            } else if lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") {
-                let res = inspector.controlSetting(action: "volume_up", value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Up"])
-            } else if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("quieter") {
-                let res = inspector.controlSetting(action: "volume_down", value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Down"])
+        // 17. System settings (Volume, Mute, Dark Mode) — strictly guarded against math/general questions!
+        if !isQuestion {
+            if lower.contains("dark mode") || lower.contains("light mode") {
+                let res = inspector.controlSetting(action: "toggle_dark_mode", value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Appearance Toggled"])
+            }
+            if (lower == "mute" || lower.hasPrefix("mute ") || lower.contains("mute audio") || lower.contains("mute sound") || lower.contains("mute volume") || lower.contains("mute my mac")) && !lower.contains("unmute") {
+                let res = inspector.controlSetting(action: "mute", value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Muted"])
+            }
+            if lower == "unmute" || lower.hasPrefix("unmute ") || lower.contains("unmute audio") || lower.contains("unmute sound") || lower.contains("unmute my mac") {
+                let res = inspector.controlSetting(action: "unmute", value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"])
+            }
+            if lower.contains("volume") && !lower.contains("volume of ") {
+                if let pct = extractNumber(from: lower) {
+                    let res = inspector.controlSetting(action: "set_volume", value: "\(pct)")
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"])
+                } else if lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") {
+                    let res = inspector.controlSetting(action: "volume_up", value: nil)
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Up"])
+                } else if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("quieter") {
+                    let res = inspector.controlSetting(action: "volume_down", value: nil)
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Down"])
+                }
             }
         }
 
-        // 19. Exact time & date
-        if lower.contains("what time") || lower.contains("what's the time") || lower.contains("current time") || lower.contains("what date") || lower.contains("what day is") {
+        // 18. Exact current time & date (tightly scoped — never hijack "what time does the sun rise?")
+        let currentTimeQueries = [
+            "what time is it", "what's the time", "whats the time", "tell me the time",
+            "current time", "what is the time", "what date is it", "what's the date",
+            "whats the date", "what is today's date", "what day is today", "what day is it",
+            "today's date", "todays date"
+        ]
+        if currentTimeQueries.contains(where: { lower.contains($0) }) && !lower.contains(" in ") {
             let dt = inspector.currentDateTimeSummary()
             return BrainResponse(reply: "It's \(dt).", toolsUsed: ["get_current_datetime"], actionBadges: ["Date & Time"])
         }
@@ -924,7 +1144,8 @@ final class SiaBrain: ObservableObject {
         name: String,
         args: [String: JSONValue],
         onStatusUpdate: @escaping (String) -> Void,
-        capturedSnapshot: inout MacSystemSnapshot?
+        capturedSnapshot: inout MacSystemSnapshot?,
+        capturedWebBundle: inout WebSearchBundle?
     ) async -> String {
         switch name {
         case "create_folder":
@@ -981,6 +1202,13 @@ final class SiaBrain: ObservableObject {
             let q = args["query"]?.stringValue ?? ""
             onStatusUpdate("Searching files")
             return inspector.searchFilesSpotlight(query: q, openFirst: false)
+
+        case "web_search":
+            let q = args["query"]?.stringValue ?? ""
+            onStatusUpdate("Searching the web")
+            let bundle = await webSearch.search(query: q, preferNews: looksLikeNewsQuery(q))
+            capturedWebBundle = bundle
+            return webSearch.formatForLLM(bundle)
 
         case "inspect_mac_tasks":
             onStatusUpdate("Checking your Mac")
@@ -1204,17 +1432,107 @@ final class SiaBrain: ObservableObject {
         return phrases.contains(where: { lower.contains($0) })
     }
 
+    // MARK: - Web Search Detection & Anti-Hallucination Classifiers
+
+    /// Detects explicit web search commands:
+    /// "search on web for ...", "search the web ...", "search online ...", "google ...", "look up ...", "search ... on the web"
+    private func extractExplicitWebSearch(from prompt: String) -> (query: String, explicitBrowser: String?)? {
+        let stripped = stripConversationalLeadIn(prompt)
+        let lower = stripped.lowercased()
+        let explicitBrowser = detectBrowser(in: lower)
+
+        let prefixPatterns = [
+            #"(?i)^(?:go\s+and\s+)?(?:search|look\s+up|find)\s+(?:on\s+the\s+web|on\s+web|the\s+web|web|online|on\s+the\s+internet|on\s+internet|on\s+google)\s+(?:for\s+|about\s+)?(.+)$"#,
+            #"(?i)^web\s+search\s+(?:for\s+)?(.+)$"#,
+            #"(?i)^google\s+(?:for\s+)?(.+)$"#,
+            #"(?i)^(?:search\s+for|search|look\s+up)\s+(.+)$"#
+        ]
+
+        for pat in prefixPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let m = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
+               let r = Range(m.range(at: 1), in: stripped) {
+                var q = String(stripped[r])
+                q = q.replacingOccurrences(of: #"(?i)\s+(?:on\s+the\s+web|on\s+web|online|on\s+the\s+internet|on\s+internet|on\s+google|in\s+google\s+chrome|in\s+chrome|in\s+safari|in\s+arc|in\s+brave|in\s+firefox)$"#, with: "", options: .regularExpression)
+                q = q.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !q.isEmpty {
+                    return (q, explicitBrowser)
+                }
+            }
+        }
+
+        // Trailing form: "Bitcoin price search on web" / "SpaceX launch on the web"
+        let suffixPatterns = [
+            #"(?i)^(.+?)\s+(?:search\s+on\s+(?:the\s+)?web|search\s+online|search\s+on\s+google)$"#
+        ]
+        for pat in suffixPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let m = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
+               let r = Range(m.range(at: 1), in: stripped) {
+                let q = String(stripped[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !q.isEmpty {
+                    return (q, explicitBrowser)
+                }
+            }
+        }
+
+        return nil
+    }
+
+    /// Automatically grounds real-time, current-event, weather, price, sports, or live factual questions
+    /// with live web search so local Ollama models never hallucinate false or outdated answers!
+    private func shouldAutoSearchWeb(for prompt: String) -> Bool {
+        let lower = stripConversationalLeadIn(prompt).lowercased()
+        let liveTriggers = [
+            "weather", "temperature in", "forecast", "is it raining",
+            "latest news", "news about", "news today", "today's news", "todays news", "breaking news",
+            "current price", "stock price", "share price", "price of", "bitcoin price", "exchange rate",
+            "usd to", "inr to", "eur to", "dollars to", "rupees to",
+            "who won", "score of", "match score", "live score", "standings",
+            "who is the current", "who is the president", "who is the prime minister", "who is the ceo",
+            "what happened", "recent ", "latest ", "newest ", "release date", "when does", "when did",
+            "2025", "2026", "2027", "right now in", "what time is it in", "check online", "from the web"
+        ]
+        return liveTriggers.contains(where: { lower.contains($0) })
+    }
+
+    private func looksLikeNewsQuery(_ prompt: String) -> Bool {
+        let lower = prompt.lowercased()
+        let words = ["news", "latest", "today", "current", "breaking", "won", "score", "match", "update", "trending", "recent"]
+        return words.contains(where: { lower.contains($0) })
+    }
+
+    private func cleanWebQueryFromQuestion(_ prompt: String) -> String {
+        var q = stripConversationalLeadIn(prompt)
+        q = q.replacingOccurrences(of: #"(?i)^(?:tell\s+me\s+(?:about\s+)?|check\s+(?:online\s+)?(?:for\s+)?|find\s+out\s+)"#, with: "", options: .regularExpression)
+        return q.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?")))
+    }
+
+    /// Detects informational questions so Mac action rules ("volume", "mute", "screenshot", "create file", "YouTube")
+    /// NEVER hijack general knowledge questions and give wrong/nonsensical responses!
+    private func looksLikeInformationalQuestion(_ lower: String) -> Bool {
+        let prefixes = [
+            "what is ", "what's ", "whats ", "what are ", "what was ", "what were ", "what does ", "what do ", "what time does ",
+            "who is ", "who's ", "who was ", "who are ", "who owns ", "who made ", "who invented ", "who won ",
+            "how do ", "how does ", "how to ", "how did ", "how can i ", "how is ", "how are ", "how much ", "how many ",
+            "why is ", "why are ", "why does ", "why do ", "why did ",
+            "when is ", "when was ", "when did ", "when does ",
+            "where is ", "where are ", "where can i ",
+            "explain ", "tell me about ", "define ", "difference between ", "compare ", "is there "
+        ]
+        return prefixes.contains(where: { lower.hasPrefix($0) })
+    }
+
     private func cleanReply(_ text: String) -> String {
-        let stripped = text.replacingOccurrences(
-            of: #"<think>[\s\S]*?</think>"#,
-            with: "",
-            options: .regularExpression
-        )
+        let stripped = text
+            .replacingOccurrences(of: #"<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"<think>[\s\S]*$"#, with: "", options: .regularExpression)
         let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Done." : trimmed
     }
 
     private func appendToHistory(user: String, assistant: String) {
+        lastConversationTurnAt = Date()
         history.append(OllamaChatMessage(role: "user", content: user))
         history.append(OllamaChatMessage(role: "assistant", content: assistant))
         if history.count > maxHistoryMessages {

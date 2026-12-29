@@ -142,6 +142,40 @@ struct SiaNoteItem: Identifiable, Codable, Equatable {
     }
 }
 
+// MARK: - Web Search Data Models
+
+struct WebSearchResult: Identifiable, Codable, Equatable, Hashable {
+    let id: UUID
+    let title: String
+    let url: String
+    let displayDomain: String
+    let snippet: String
+    let source: String
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        url: String,
+        displayDomain: String,
+        snippet: String,
+        source: String = "Web"
+    ) {
+        self.id = id
+        self.title = title
+        self.url = url
+        self.displayDomain = displayDomain
+        self.snippet = snippet
+        self.source = source
+    }
+}
+
+struct WebSearchBundle: Equatable {
+    let query: String
+    let instantAnswer: String?
+    let results: [WebSearchResult]
+    let searchPageURL: String
+}
+
 // MARK: - Conversation Model
 
 struct ConversationEntry: Identifiable, Equatable {
@@ -152,6 +186,8 @@ struct ConversationEntry: Identifiable, Equatable {
     let toolsUsed: [String]
     let actionBadges: [String]
     let snapshot: MacSystemSnapshot?
+    let webResults: [WebSearchResult]
+    let webSearchURL: String?
     let usedOfflineFallback: Bool
     let isStreaming: Bool
 
@@ -163,6 +199,8 @@ struct ConversationEntry: Identifiable, Equatable {
         toolsUsed: [String] = [],
         actionBadges: [String] = [],
         snapshot: MacSystemSnapshot? = nil,
+        webResults: [WebSearchResult] = [],
+        webSearchURL: String? = nil,
         usedOfflineFallback: Bool = false,
         isStreaming: Bool = false
     ) {
@@ -173,6 +211,8 @@ struct ConversationEntry: Identifiable, Equatable {
         self.toolsUsed = toolsUsed
         self.actionBadges = actionBadges
         self.snapshot = snapshot
+        self.webResults = webResults
+        self.webSearchURL = webSearchURL
         self.usedOfflineFallback = usedOfflineFallback
         self.isStreaming = isStreaming
     }
@@ -214,6 +254,12 @@ final class SiaSettings: ObservableObject {
     @Published var soundEffectsEnabled: Bool {
         didSet { UserDefaults.standard.set(soundEffectsEnabled, forKey: "sia.soundEffectsEnabled") }
     }
+    @Published var autoDuckMedia: Bool {
+        didSet { UserDefaults.standard.set(autoDuckMedia, forKey: "sia.autoDuckMedia") }
+    }
+    @Published var autoWebSearch: Bool {
+        didSet { UserDefaults.standard.set(autoWebSearch, forKey: "sia.autoWebSearch") }
+    }
     @Published var listeningTimeoutSeconds: Double {
         didSet { UserDefaults.standard.set(listeningTimeoutSeconds, forKey: "sia.listeningTimeoutSeconds") }
     }
@@ -238,6 +284,8 @@ final class SiaSettings: ObservableObject {
         self.speechRate = storedRate ?? 0.51
         self.speakResponses = d.object(forKey: "sia.speakResponses") as? Bool ?? true
         self.soundEffectsEnabled = d.object(forKey: "sia.soundEffectsEnabled") as? Bool ?? true
+        self.autoDuckMedia = d.object(forKey: "sia.autoDuckMedia") as? Bool ?? true
+        self.autoWebSearch = d.object(forKey: "sia.autoWebSearch") as? Bool ?? true
         let storedListenTimeout = d.object(forKey: "sia.listeningTimeoutSeconds") as? Double
         self.listeningTimeoutSeconds = storedListenTimeout ?? 4.5
         let storedDismiss = d.object(forKey: "sia.autoDismissSeconds") as? Double

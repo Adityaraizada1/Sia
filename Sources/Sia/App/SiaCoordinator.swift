@@ -63,6 +63,7 @@ final class SiaCoordinator: ObservableObject {
         voiceEngine.stopAll()
         hotkeyMonitor.stop()
         synthesizer.shutdownNeuralEngine()
+        AudioDuckingManager.shared.restoreImmediatelyOnShutdown()
     }
 
     func restartHotkeyMonitor() {
@@ -102,6 +103,16 @@ final class SiaCoordinator: ObservableObject {
             self?.handleTimerCompleted(timer)
         }
 
+        // Automatically attach global Option hotkey the moment Accessibility permission is granted
+        permissions.$accessibilityGranted
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] granted in
+                guard let self, granted, !self.globalHotkeyActive else { return }
+                self.restartHotkeyMonitor()
+            }
+            .store(in: &cancellables)
+
         voiceEngine.onWakeWordDetected = { [weak self] remainder in
             guard let self else { return }
             self.handleWakeWordTriggered(remainder: remainder)
@@ -122,10 +133,12 @@ final class SiaCoordinator: ObservableObject {
 
         synthesizer.onFinishedSpeaking = { [weak self] in
             guard let self else { return }
+            // Restore any ducked video/system volume once Sia finishes speaking!
+            AudioDuckingManager.shared.restoreVolume(animated: true)
             if case .speaking = self.phase {
                 self.scheduleAutoDismiss()
                 // Resume wake-word standby promptly once TTS audio finishes
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
                     guard let self, !self.synthesizer.isSpeaking else { return }
                     if self.settings.wakeWordEnabled {
                         if case .speaking = self.phase {
@@ -198,13 +211,20 @@ final class SiaCoordinator: ObservableObject {
         currentTask?.cancel()
         synthesizer.stop()
 
+        // Step 1: Smoothly duck any playing YouTube/video/system volume FIRST, then appear!
+        if settings.autoDuckMedia {
+            AudioDuckingManager.shared.duckForListening()
+        }
+
         SoundFX.shared.playWakeChime()
         isTypingMode = false
         showingCompactOnly = true
         activeUserPrompt = remainder ?? ""
         phase = .listening
         presentHUD(expanded: false)
-        armListeningWatchdog(pushToTalk: false)
+        if remainder == nil || remainder?.isEmpty == true {
+            armListeningWatchdog(pushToTalk: false)
+        }
     }
 
     private func handleTimerCompleted(_ timer: SiaTimerItem) {
@@ -262,6 +282,11 @@ final class SiaCoordinator: ObservableObject {
             return
         }
 
+        // Smoothly duck any playing YouTube/video/system audio before appearing & listening
+        if settings.autoDuckMedia {
+            AudioDuckingManager.shared.duckForListening()
+        }
+
         SoundFX.shared.playWakeChime()
         isTypingMode = false
         showingCompactOnly = true
@@ -278,6 +303,10 @@ final class SiaCoordinator: ObservableObject {
         currentTask?.cancel()
         synthesizer.stop()
         voiceEngine.stopListeningForProcessing()
+
+        if settings.autoDuckMedia {
+            AudioDuckingManager.shared.duckForListening()
+        }
 
         isTypingMode = true
         showingCompactOnly = true
@@ -304,7 +333,7 @@ final class SiaCoordinator: ObservableObject {
         latestEntry = entry
         showingCompactOnly = false
         phase = .speaking
-        presentHUD(expanded: true, hasSnapshot: entry.snapshot != nil)
+        presentHUD(expanded: true, hasRichContent: entry.snapshot != nil || !entry.webResults.isEmpty)
         scheduleAutoDismiss(overrideDelay: 8.0)
     }
 
@@ -314,6 +343,7 @@ final class SiaCoordinator: ObservableObject {
 
     func stopSpeaking() {
         synthesizer.stop()
+        AudioDuckingManager.shared.restoreVolume(animated: true)
         scheduleAutoDismiss()
         if settings.wakeWordEnabled {
             voiceEngine.startWakeWordStandby()
@@ -331,6 +361,9 @@ final class SiaCoordinator: ObservableObject {
         isTypingMode = false
         phase = .idle
         showingCompactOnly = true
+
+        // Smoothly bring ducked video/system volume right back up when Sia disappears!
+        AudioDuckingManager.shared.restoreVolume(animated: true)
 
         if isHUDVisible {
             withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
@@ -400,7 +433,7 @@ final class SiaCoordinator: ObservableObject {
                         }
                     }
                 },
-                onPartialReply: { partialText, badges, snap in
+                onPartialReply: { partialText, badges, snap, webResults, webURL in
                     guard !Task.isCancelled else { return }
                     let liveEntry = ConversationEntry(
                         id: entryID,
@@ -410,6 +443,8 @@ final class SiaCoordinator: ObservableObject {
                         toolsUsed: [],
                         actionBadges: badges,
                         snapshot: snap,
+                        webResults: webResults,
+                        webSearchURL: webURL,
                         usedOfflineFallback: false,
                         isStreaming: true
                     )
@@ -417,13 +452,14 @@ final class SiaCoordinator: ObservableObject {
                     if self.showingCompactOnly {
                         self.showingCompactOnly = false
                         self.phase = .speaking
-                        self.presentHUD(expanded: true, hasSnapshot: snap != nil)
+                        self.presentHUD(expanded: true, hasRichContent: snap != nil || !webResults.isEmpty)
                     }
                 },
                 onCompleteSentence: self.settings.speakResponses ? { sentence in
                     guard !Task.isCancelled else { return }
                     if !startedStreamingSpeech {
                         startedStreamingSpeech = true
+                        AudioDuckingManager.shared.prepareForSiaSpeech()
                         self.synthesizer.beginStreamingSpeech()
                     }
                     self.synthesizer.enqueueSentence(sentence)
@@ -443,6 +479,8 @@ final class SiaCoordinator: ObservableObject {
                 toolsUsed: result.toolsUsed,
                 actionBadges: result.actionBadges,
                 snapshot: result.snapshot,
+                webResults: result.webResults,
+                webSearchURL: result.webSearchURL,
                 usedOfflineFallback: result.usedOfflineFallback,
                 isStreaming: false
             )
@@ -452,16 +490,20 @@ final class SiaCoordinator: ObservableObject {
                 self.history.removeLast()
             }
 
+            let hasRich = result.snapshot != nil || !result.webResults.isEmpty
             self.showingCompactOnly = false
             self.phase = .speaking
-            self.presentHUD(expanded: true, hasSnapshot: result.snapshot != nil)
+            self.presentHUD(expanded: true, hasRichContent: hasRich)
 
-            if startedStreamingSpeech {
+            if startedStreamingSpeech && result.alreadyStreamedSpeech {
                 self.synthesizer.finishStreamingSpeech()
             } else if self.settings.speakResponses {
+                if startedStreamingSpeech { self.synthesizer.stop() }
+                AudioDuckingManager.shared.prepareForSiaSpeech()
                 self.synthesizer.speak(result.reply)
             } else {
-                self.scheduleAutoDismiss()
+                AudioDuckingManager.shared.restoreVolume(animated: true)
+                self.scheduleAutoDismiss(overrideDelay: hasRich ? max(8.5, self.settings.autoDismissSeconds) : nil)
                 if self.settings.wakeWordEnabled {
                     self.voiceEngine.startWakeWordStandby()
                 } else {
@@ -471,12 +513,18 @@ final class SiaCoordinator: ObservableObject {
         }
     }
 
+    /// Allows the expanded HUD card to grow taller when user expands additional web results.
+    func updateExpandedHUDHeight(extraTall: Bool) {
+        guard isHUDVisible, !showingCompactOnly else { return }
+        hudPanel?.resizeTopCenter(width: 528, height: extraTall ? 650 : 575, animated: true)
+    }
+
     // MARK: - Panel Layout, Listening Watchdog & Auto-Dismiss
 
-    private func presentHUD(expanded: Bool, hasSnapshot: Bool = false, typingBar: Bool = false) {
+    private func presentHUD(expanded: Bool, hasRichContent: Bool = false, typingBar: Bool = false) {
         setupHUDPanelIfNeeded()
         let width: CGFloat = expanded ? 528 : (typingBar ? 500 : 496)
-        let height: CGFloat = expanded ? (hasSnapshot ? 575 : 370) : 148
+        let height: CGFloat = expanded ? (hasRichContent ? 575 : 385) : 148
 
         if !isHUDVisible || !hudPresented {
             isHUDHovered = false

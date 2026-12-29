@@ -185,7 +185,8 @@ final class OllamaClient {
         baseURL: String,
         model: String,
         messages: [OllamaChatMessage],
-        tools: [[String: Any]]?
+        tools: [[String: Any]]?,
+        temperature: Double = 0.25
     ) async throws -> OllamaChatMessage {
         guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
             throw OllamaError.unreachable(baseURL)
@@ -196,7 +197,7 @@ final class OllamaClient {
             "stream": false,
             "keep_alive": "15m",
             "options": [
-                "temperature": 0.45,
+                "temperature": temperature,
                 "num_ctx": 4096
             ]
         ]
@@ -247,6 +248,7 @@ final class OllamaClient {
         baseURL: String,
         model: String,
         messages: [OllamaChatMessage],
+        temperature: Double = 0.25,
         onToken: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
@@ -258,7 +260,7 @@ final class OllamaClient {
             "stream": true,
             "keep_alive": "15m",
             "options": [
-                "temperature": 0.45,
+                "temperature": temperature,
                 "num_ctx": 4096
             ]
         ]
@@ -286,7 +288,6 @@ final class OllamaClient {
 
         var fullRaw = ""
         var visibleEmittedLength = 0
-        var insideThinkBlock = false
         let decoder = JSONDecoder()
 
         for try await line in bytes.lines {
@@ -298,26 +299,24 @@ final class OllamaClient {
             if let token = chunk.message?.content, !token.isEmpty {
                 fullRaw += token
 
-                // Filter <think>...</think> blocks from reasoning models (e.g. Qwen3 / DeepSeek) cleanly
-                if fullRaw.contains("<think>") && !fullRaw.contains("</think>") {
-                    insideThinkBlock = true
-                    continue
-                }
-                if insideThinkBlock && fullRaw.contains("</think>") {
-                    insideThinkBlock = false
-                }
-                guard !insideThinkBlock else { continue }
-
-                let sanitized = fullRaw.replacingOccurrences(
+                // Safely filter complete AND in-progress <think>...</think> blocks without leaking "<th"!
+                let strippedComplete = fullRaw.replacingOccurrences(
                     of: #"<think>[\s\S]*?</think>"#,
                     with: "",
                     options: .regularExpression
-                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                // If an unclosed <think> block is currently streaming, hold back output until </think> arrives
+                if strippedComplete.contains("<think>") {
+                    continue
+                }
+                // Hold back trailing partial tag prefix like "<", "<t", "<th", "<thi", "<thin", "<think"
+                let safeVisible = Self.trimTrailingThinkTagPrefix(strippedComplete)
+                    .replacingOccurrences(of: #"^\s+"#, with: "", options: .regularExpression)
 
-                if sanitized.count > visibleEmittedLength {
-                    let deltaStart = sanitized.index(sanitized.startIndex, offsetBy: visibleEmittedLength)
-                    let delta = String(sanitized[deltaStart...])
-                    visibleEmittedLength = sanitized.count
+                if safeVisible.count > visibleEmittedLength {
+                    let deltaStart = safeVisible.index(safeVisible.startIndex, offsetBy: visibleEmittedLength)
+                    let delta = String(safeVisible[deltaStart...])
+                    visibleEmittedLength = safeVisible.count
                     if !delta.isEmpty {
                         await onToken(delta)
                     }
@@ -330,7 +329,18 @@ final class OllamaClient {
 
         let finalClean = fullRaw
             .replacingOccurrences(of: #"<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"<think>[\s\S]*$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return finalClean
+    }
+
+    private static func trimTrailingThinkTagPrefix(_ s: String) -> String {
+        let prefixes = ["<think", "<thin", "<thi", "<th", "<t", "<"]
+        for p in prefixes {
+            if s.hasSuffix(p) {
+                return String(s.dropLast(p.count))
+            }
+        }
+        return s
     }
 }
