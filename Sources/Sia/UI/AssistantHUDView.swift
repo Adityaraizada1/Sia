@@ -90,15 +90,16 @@ struct AssistantHUDView: View {
     private var orbLevel: Float {
         switch coordinator.phase {
         case .listening:
-            return max(0.08, coordinator.voiceEngine.audioLevel)
+            return max(0.04, coordinator.voiceEngine.audioLevel)
         case .speaking:
-            return max(0.16, coordinator.synthesizer.speakingLevel)
+            // Move expressively ONLY while Sia is actively speaking; settle calmly once finished
+            return coordinator.synthesizer.isSpeaking ? max(0.08, coordinator.synthesizer.speakingLevel) : 0.03
         case .thinking:
-            return 0.40
+            return 0.32
         case .error:
-            return 0.24
+            return 0.20
         case .idle:
-            return 0.05
+            return 0.03
         }
     }
 
@@ -193,25 +194,25 @@ struct AssistantHUDView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Compact Liquid Glass Pill (Hugs Content Tightly, ChatGPT Fluid Orb, Zero Ghosting!)
+    // MARK: - Compact Liquid Glass Pill (Petite Dynamic-Island Fit, Smoothly Expands When Needed!)
 
     private var compactLiquidPill: some View {
-        HStack(spacing: 11) {
-            // ChatGPT-Voice-inspired Living Sky-Cloud Fluid Sphere (No Ring / No Time Outline!)
+        HStack(spacing: 10) {
+            // ChatGPT-Voice-inspired Living Sky-Cloud Fluid Sphere
             MetalOrbView(
                 audioLevel: orbLevel,
                 mode: coordinator.phase.shaderMode,
                 isActive: coordinator.isHUDVisible
             )
-            .frame(width: 38, height: 38)
+            .frame(width: 32, height: 32)
 
-            // Crisp Phase-Keyed Text Area (Isolated from Liquid Glass backdrop = zero ghosting!)
-            ZStack(alignment: .leading) {
+            // Tightly-hugging Phase-Keyed Text Area (no greedy maxWidth — expands smoothly only as text grows!)
+            Group {
                 switch coordinator.phase {
                 case .listening:
                     if hasSpokenText {
                         Text(liveTranscriptText)
-                            .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.98))
                             .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 1)
                             .lineLimit(2)
@@ -222,7 +223,7 @@ struct AssistantHUDView: View {
                             .transition(.opacity)
                     } else {
                         Text("Listening")
-                            .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.92))
                             .shadow(color: .black.opacity(0.25), radius: 2, x: 0, y: 1)
                             .fixedSize()
@@ -234,11 +235,11 @@ struct AssistantHUDView: View {
                     ShimmerStatusText(text: status.replacingOccurrences(of: "...", with: ""))
                         .fixedSize()
                         .id("thinking-\(status)")
-                        .transition(.opacity.combined(with: .offset(y: 3)))
+                        .transition(.opacity.combined(with: .offset(y: 2)))
 
                 case .error(let msg):
                     Text(msg)
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
                         .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.74))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -248,7 +249,7 @@ struct AssistantHUDView: View {
                 case .speaking:
                     if let entry = coordinator.latestEntry {
                         Text(entry.assistantReply)
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.98))
                             .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 1)
                             .lineLimit(2)
@@ -257,7 +258,7 @@ struct AssistantHUDView: View {
                             .transition(.opacity)
                     } else {
                         Text("Sia")
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.95))
                             .fixedSize()
                             .id("speaking-fallback")
@@ -265,19 +266,18 @@ struct AssistantHUDView: View {
 
                 default:
                     Text("Sia")
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.95))
                         .fixedSize()
                         .id("idle")
                 }
             }
-            .frame(maxWidth: 310, alignment: .leading)
 
-            // Trailing Indicator: Living Sky-White Voice Wave, Thinking Pulse, Checkmark Caption, or Hover Micro-Controls
+            // Trailing Indicator: Silky 60fps Voice Wave, Thinking Pulse, Checkmark Caption, or Hover Micro-Controls
             Group {
                 if isHoveringHUD {
                     HStack(spacing: 5) {
-                        HUDCircleIconButton(systemName: "keyboard", size: 24, iconSize: 10.5) {
+                        HUDCircleIconButton(systemName: "keyboard", size: 22, iconSize: 10) {
                             coordinator.summonTypingMode()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                                 isQuickTypeFocused = true
@@ -285,7 +285,7 @@ struct AssistantHUDView: View {
                         }
                         .help("Type to Sia (⌘K)")
 
-                        HUDCircleIconButton(systemName: "xmark", size: 24, iconSize: 9.5) {
+                        HUDCircleIconButton(systemName: "xmark", size: 22, iconSize: 9) {
                             coordinator.dismissHUD()
                         }
                         .help("Dismiss (Esc)")
@@ -297,15 +297,15 @@ struct AssistantHUDView: View {
                         audioLevel: coordinator.voiceEngine.audioLevel,
                         isActive: coordinator.isHUDVisible
                     )
-                    .frame(width: 28, height: 22)
+                    .frame(width: 26, height: 20)
                     .transition(.opacity)
                 } else if case .thinking = coordinator.phase {
                     ThinkingPulseBars(accent: phaseAccents.first ?? .cyan)
-                        .frame(width: 24, height: 18)
+                        .frame(width: 22, height: 16)
                         .transition(.opacity)
                 } else if case .speaking = coordinator.phase, coordinator.latestEntry?.isCompactConfirmation == true {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color(red: 0.28, green: 0.90, blue: 0.66))
                         .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
@@ -313,11 +313,12 @@ struct AssistantHUDView: View {
             .padding(.leading, 2)
         }
         .padding(.leading, 7)
-        .padding(.trailing, 15)
-        .padding(.vertical, 7)
-        .frame(minHeight: 52)
-        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.36, shadowRadius: 18))
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: liveTranscriptText.count)
+        .padding(.trailing, 13)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44)
+        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.36, shadowRadius: 16))
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: liveTranscriptText)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: phaseTransitionKey)
     }
 
     // MARK: - Spotlight-Style Liquid Glass Quick Type Capsule
@@ -661,36 +662,77 @@ struct ShimmerStatusText: View {
     }
 }
 
-// MARK: - Living Fluid Voice Waveform (Sky-White, Breathes Smoothly at Rest & Surges with Voice)
+// MARK: - Silky 60fps Frame-Interpolated Voice Waveform (Zero Jerkiness!)
+
+private final class SmoothWaveformBuffer {
+    var smoothedHeights: [CGFloat] = [0.22, 0.26, 0.30, 0.26, 0.22]
+    var smoothedLevel: CGFloat = 0.0
+    var lastTime: TimeInterval = 0
+}
 
 struct LivingWaveformView: View {
     var bands: [Float]
     var audioLevel: Float
     var isActive: Bool
 
+    @State private var buffer = SmoothWaveformBuffer()
+
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isActive)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 3) {
-                ForEach(0..<5, id: \.self) { i in
-                    let rawBand = i < bands.count ? CGFloat(bands[i]) : 0.14
-                    let centerWeight: CGFloat = [0.55, 0.82, 1.0, 0.82, 0.55][i]
-                    let breathe = 0.24 + 0.16 * CGFloat(sin(t * 4.2 + Double(i) * 0.92)) * centerWeight
-                    let voiceHeight = rawBand * (0.65 + CGFloat(audioLevel) * 0.65)
-                    let finalNorm = min(1.0, max(breathe, voiceHeight))
+            let now = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, size in
+                let dt: Double
+                if buffer.lastTime == 0 {
+                    dt = 1.0 / 60.0
+                } else {
+                    dt = min(0.05, max(0.001, now - buffer.lastTime))
+                }
+                buffer.lastTime = now
 
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.98),
-                                    Color(red: 0.34, green: 0.84, blue: 1.0).opacity(0.92)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                // Smooth the 9Hz mic audio level into a fluid 60fps envelope (eliminates stair-step jumps!)
+                let targetLevel = CGFloat(min(1.0, max(0.0, audioLevel)))
+                let envRate: Double = targetLevel > buffer.smoothedLevel ? 14.0 : 8.5
+                buffer.smoothedLevel += (targetLevel - buffer.smoothedLevel) * CGFloat(1.0 - exp(-dt * envRate))
+
+                let barCount = 5
+                let barWidth: CGFloat = 2.5
+                let spacing: CGFloat = 3.0
+                let totalW = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * spacing
+                let startX = (size.width - totalW) * 0.5
+                let centerWeights: [CGFloat] = [0.56, 0.84, 1.0, 0.84, 0.56]
+                let phaseOffsets: [Double] = [0.0, 0.85, 1.7, 2.55, 3.4]
+
+                let gradient = Gradient(colors: [
+                    Color.white.opacity(0.98),
+                    Color(red: 0.34, green: 0.84, blue: 1.0).opacity(0.92)
+                ])
+
+                for i in 0..<barCount {
+                    let rawBand = i < bands.count ? CGFloat(min(1.0, max(0.0, bands[i]))) : 0.12
+                    // Smooth additive wave (no sharp max() kinks!): calm gentle sine wave + organic voice swell
+                    let gentleWave = 0.24 + 0.11 * CGFloat(sin(now * 3.2 + phaseOffsets[i])) * centerWeights[i]
+                    let voiceMod = 0.5 + 0.5 * CGFloat(sin(now * 6.8 + phaseOffsets[i] * 1.4))
+                    let voiceDrive = (buffer.smoothedLevel * 0.68 + rawBand * 0.32) * centerWeights[i] * (0.68 + 0.32 * voiceMod)
+                    let targetNorm = min(1.0, max(0.18, gentleWave + voiceDrive * 0.88))
+
+                    // Per-bar exponential smoothing at 60fps for liquid-smooth rise & fall
+                    let barRate: Double = targetNorm > buffer.smoothedHeights[i] ? 16.0 : 10.0
+                    buffer.smoothedHeights[i] += (targetNorm - buffer.smoothedHeights[i]) * CGFloat(1.0 - exp(-dt * barRate))
+
+                    let barHeight = max(4.5, buffer.smoothedHeights[i] * size.height)
+                    let x = startX + CGFloat(i) * (barWidth + spacing)
+                    let y = (size.height - barHeight) * 0.5
+                    let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
+                    let path = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
+
+                    context.fill(
+                        path,
+                        with: .linearGradient(
+                            gradient,
+                            startPoint: CGPoint(x: rect.midX, y: rect.minY),
+                            endPoint: CGPoint(x: rect.midX, y: rect.maxY)
                         )
-                        .frame(width: 2.6, height: max(5.5, finalNorm * 20.0))
+                    )
                 }
             }
         }

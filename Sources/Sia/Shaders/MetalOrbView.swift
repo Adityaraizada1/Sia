@@ -3,15 +3,15 @@ import MetalKit
 import simd
 
 struct OrbUniforms {
-    var time: Float
-    var audioLevel: Float
-    var mode: Float // 0=idle, 1=listening, 2=thinking, 3=speaking, 4=error
-    var padding: Float = 0
+    var flowPhase: Float     // Frame-integrated smooth cloud drift phase (never jumps with elapsed time!)
+    var ripplePhase: Float   // Frame-integrated organic boundary ripple phase
+    var audioLevel: Float    // Smooth voice energy (0...1)
+    var mode: Float          // 0=idle, 1=listening, 2=thinking, 3=speaking, 4=error
 }
 
 /// ChatGPT-Voice-inspired living liquid sky-cloud sphere rendered at 60fps on Metal.
-/// Uses domain-warped fluid FBM clouds with organic voice-reactive edge ripples
-/// in luminous sky-blue, cerulean, and pearlescent cloud-white (auto-pauses when hidden).
+/// Uses frame-integrated phase (zero speed-explosion over long uptime!) so the clouds drift calmly
+/// at rest and swell/ripple smoothly in sync with the AI's voice when speaking.
 struct MetalOrbView: NSViewRepresentable {
     var audioLevel: Float
     var mode: Float
@@ -43,6 +43,9 @@ struct MetalOrbView: NSViewRepresentable {
         context.coordinator.targetMode = mode
         if nsView.isPaused == isActive {
             nsView.isPaused = !isActive
+            if isActive {
+                context.coordinator.resetFrameClock()
+            }
         }
     }
 
@@ -50,12 +53,18 @@ struct MetalOrbView: NSViewRepresentable {
         private var device: MTLDevice?
         private var commandQueue: MTLCommandQueue?
         private var pipelineState: MTLRenderPipelineState?
-        private var startTime = CACurrentMediaTime()
+        private var lastFrameTime = CACurrentMediaTime()
 
         var targetAudioLevel: Float = 0.0
         var targetMode: Float = 1.0
         private var smoothedAudio: Float = 0.0
         private var smoothedMode: Float = 1.0
+        private var flowPhase: Float = 0.0
+        private var ripplePhase: Float = 0.0
+
+        func resetFrameClock() {
+            lastFrameTime = CACurrentMediaTime()
+        }
 
         func setup(device: MTLDevice?) {
             guard let device else { return }
@@ -93,11 +102,43 @@ struct MetalOrbView: NSViewRepresentable {
                   let renderPassDescriptor = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable else { return }
 
-            smoothedAudio = smoothedAudio * 0.72 + targetAudioLevel * 0.28
-            smoothedMode = smoothedMode * 0.86 + targetMode * 0.14
+            let now = CACurrentMediaTime()
+            let dt = Float(min(0.05, max(0.001, now - lastFrameTime)))
+            lastFrameTime = now
+
+            // Frame-rate independent smooth audio & mode interpolation (fluid rise, silky gentle settle)
+            let audioRate: Float = targetAudioLevel > smoothedAudio ? 11.0 : 6.5
+            smoothedAudio += (targetAudioLevel - smoothedAudio) * (1.0 - exp(-dt * audioRate))
+            smoothedMode += (targetMode - smoothedMode) * (1.0 - exp(-dt * 6.0))
+
+            // Smooth, calm phase integration — NEVER multiplies total uptime by changing amp!
+            let isSpeakingMode = smoothedMode > 2.4 && smoothedMode < 3.5
+            let isThinkingMode = smoothedMode > 1.5 && smoothedMode <= 2.4
+
+            let flowSpeed: Float
+            let rippleSpeed: Float
+            if isSpeakingMode {
+                // Moves smoothly and expressively WITH the AI's voice; calms down in pauses!
+                flowSpeed = 0.24 + smoothedAudio * 0.72
+                rippleSpeed = 1.05 + smoothedAudio * 2.10
+            } else if isThinkingMode {
+                flowSpeed = 0.56
+                rippleSpeed = 1.75
+            } else {
+                // Listening / idle: gentle calm cloud drift, subtly responding to user's voice
+                flowSpeed = 0.26 + smoothedAudio * 0.42
+                rippleSpeed = 1.15 + smoothedAudio * 1.45
+            }
+
+            flowPhase += dt * flowSpeed
+            ripplePhase += dt * rippleSpeed
+            // Keep floats in bounded precision range cleanly over days of uptime
+            if flowPhase > 1000.0 { flowPhase -= 1000.0 }
+            if ripplePhase > 628.3185 { ripplePhase -= 628.3185 }
 
             var uniforms = OrbUniforms(
-                time: Float(CACurrentMediaTime() - startTime),
+                flowPhase: flowPhase,
+                ripplePhase: ripplePhase,
                 audioLevel: smoothedAudio,
                 mode: smoothedMode
             )
@@ -124,10 +165,10 @@ struct MetalOrbView: NSViewRepresentable {
         };
 
         struct OrbUniforms {
-            float time;
+            float flowPhase;
+            float ripplePhase;
             float audioLevel;
             float mode;
-            float padding;
         };
 
         vertex VertexOut orbVertex(uint vid [[vertex_id]]) {
@@ -143,7 +184,6 @@ struct MetalOrbView: NSViewRepresentable {
             return out;
         }
 
-        // Smooth 2D value noise + FBM for painterly ChatGPT-Voice liquid clouds
         float hash21(float2 p) {
             p = fract(p * float2(123.34, 456.21));
             p += dot(p, p + 45.32);
@@ -178,7 +218,8 @@ struct MetalOrbView: NSViewRepresentable {
             float2 p = in.uv;
             float r = length(p);
             float angle = atan2(p.y, p.x);
-            float t = u.time;
+            float fp = u.flowPhase;
+            float rp = u.ripplePhase;
             float amp = clamp(u.audioLevel, 0.0, 1.0);
 
             // Phase blend weights
@@ -187,37 +228,33 @@ struct MetalOrbView: NSViewRepresentable {
             float errW    = smoothstep(3.3, 4.0, u.mode);
             float listenW = max(0.0, 1.0 - thinkW - speakW - errW);
 
-            // Organic liquid boundary ripple (ChatGPT Voice fluid edge motion when speaking/listening!)
-            float edgeAmp = 0.012 + amp * 0.048 + speakW * 0.024 + thinkW * 0.016;
-            float ripple = sin(angle * 3.0 + t * 2.8) * edgeAmp
-                         + cos(angle * 4.0 - t * 2.2) * (edgeAmp * 0.58)
-                         + sin(angle * 2.0 - t * 3.4) * (edgeAmp * 0.42);
-            float baseRadius = 0.78 + amp * 0.055 + ripple;
+            // Organic liquid boundary motion: calm at rest, expressive & fluid when AI or user speaks!
+            float edgeAmp = 0.008 + amp * (0.044 + speakW * 0.024) + thinkW * 0.012;
+            float ripple = sin(angle * 3.0 + rp) * edgeAmp
+                         + cos(angle * 4.0 - rp * 0.78) * (edgeAmp * 0.56)
+                         + sin(angle * 2.0 - rp * 1.18) * (edgeAmp * 0.40);
+            float baseRadius = 0.77 + amp * (0.055 + speakW * 0.032) + ripple;
 
             float sphereMask = smoothstep(baseRadius + 0.026, baseRadius - 0.026, r);
             float rNorm = clamp(r / max(baseRadius, 0.001), 0.0, 1.0);
             float z = sqrt(max(0.0, 1.0 - rNorm * rNorm));
 
-            // Spherical projection so clouds drift across a volumetric liquid globe
+            // Spherical projection with integrated cloud drift (silky & never hyper-fast!)
             float2 sp = p * (1.55 - 0.45 * z);
-            float flowSpeed = 0.38 + amp * 0.45 + thinkW * 0.48 + speakW * 0.30;
 
-            // Double domain-warped FBM for silky billowing sky-clouds
             float2 q = float2(
-                fbm(sp + float2(t * flowSpeed * 0.65, -t * flowSpeed * 0.45)),
-                fbm(sp + float2(-t * flowSpeed * 0.50 + 5.2, t * flowSpeed * 0.55 + 1.3))
+                fbm(sp + float2(fp * 0.65, -fp * 0.45)),
+                fbm(sp + float2(-fp * 0.50 + 5.2, fp * 0.55 + 1.3))
             );
             float2 warp = float2(
-                fbm(sp + 2.6 * q + float2(1.7, 9.2) + t * flowSpeed * 0.35),
-                fbm(sp + 2.6 * q + float2(8.3, 2.8) - t * flowSpeed * 0.30)
+                fbm(sp + 2.5 * q + float2(1.7, 9.2) + fp * 0.32),
+                fbm(sp + 2.5 * q + float2(8.3, 2.8) - fp * 0.28)
             );
-            float cloud = fbm(sp + 2.4 * warp);
+            float cloud = fbm(sp + 2.3 * warp);
 
-            // Secondary bright crest wave for crisp watercolor depth
-            float crest = smoothstep(0.42, 0.84, cloud + 0.14 * sin(t * 1.4 + q.x * 4.0) + amp * 0.12);
+            float crest = smoothstep(0.42, 0.84, cloud + 0.12 * sin(fp * 1.3 + q.x * 3.5) + amp * 0.16);
             float deepPool = smoothstep(0.62, 0.18, cloud);
 
-            // ChatGPT Voice Iconic Sky-Blue & Pearl-White Cloud Palettes
             // Listening: Luminous Sky-Blue + Deep Cerulean + Pure Cloud White
             float3 lDeep  = float3(0.06, 0.34, 0.82);
             float3 lMid   = float3(0.24, 0.72, 0.99);
@@ -242,21 +279,17 @@ struct MetalOrbView: NSViewRepresentable {
             float3 cMid   = lMid   * listenW + tMid   * thinkW + sMid   * speakW + eMid   * errW;
             float3 cCloud = lCloud * listenW + tCloud * thinkW + sCloud * speakW + eCloud * errW;
 
-            // Mix deep azure pools -> sky midtones -> billowing pearl-white clouds
             float3 col = mix(cMid, cDeep, deepPool * 0.82);
-            col = mix(col, cCloud, crest * (0.78 + amp * 0.16));
+            col = mix(col, cCloud, crest * (0.76 + amp * 0.18));
 
-            // Soft volumetric daylight shading (top-illuminated atmospheric cloud globe, no harsh white dot)
             float dayShade = 0.86 + 0.18 * clamp(p.y * 0.65 + z * 0.55, 0.0, 1.0);
             col *= dayShade;
 
-            // Delicate luminous Fresnel rim (airy sky-white glow along outer edge)
             float fresnel = pow(rNorm, 3.2);
             col = mix(col, cCloud, fresnel * 0.46);
 
-            // Soft sky atmospheric halo outside the sphere
             float haloD = max(0.0, r - baseRadius * 0.90) * 5.8;
-            float outerGlow = exp(-(haloD * haloD)) * (0.28 + amp * 0.28);
+            float outerGlow = exp(-(haloD * haloD)) * (0.24 + amp * (0.30 + speakW * 0.16));
             float3 haloCol = mix(cMid, cCloud, 0.35);
 
             float3 finalRGB = col * sphereMask + haloCol * outerGlow * (1.0 - sphereMask * 0.82);

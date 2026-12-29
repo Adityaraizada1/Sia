@@ -325,9 +325,14 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
             Task { @MainActor in
                 guard let self, let player = self.audioPlayer, player.isPlaying else { return }
                 player.updateMeters()
-                let power = player.averagePower(forChannel: 0)
-                let normalized = max(0.08, min(1.0, (power + 42.0) / 36.0))
-                self.speakingLevel = self.speakingLevel * 0.52 + normalized * 0.48
+                let avg = player.averagePower(forChannel: 0)
+                let peak = player.peakPower(forChannel: 0)
+                // Blend average & peak dB with natural syllable curve so the orb breathes with speech cadence
+                let blendedDB = avg * 0.72 + peak * 0.28
+                let linear = max(0.0, min(1.0, (blendedDB + 46.0) / 38.0))
+                let shaped = pow(linear, 1.35)
+                let alpha: Float = shaped > self.speakingLevel ? 0.32 : 0.18
+                self.speakingLevel = self.speakingLevel * (1.0 - alpha) + shaped * alpha
             }
         }
     }
