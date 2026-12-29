@@ -73,8 +73,9 @@ final class AudioDuckingManager {
         guard !userExplicitlyChangedVolume, let original = savedSystemVolume else { return }
 
         let current = CoreAudioVolume.getOutputVolume() ?? original
-        // If user manually moved Mac volume keys significantly while Sia was open, respect their manual change
-        if let applied = lastAppliedSystemVolume, abs(current - applied) > 0.12, abs(current - original) > 0.06 {
+        // Bluetooth devices like AirPods step volume in ~6.25% increments; allow slightly wider tolerance
+        let manualTolerance: Float = CoreAudioVolume.isDefaultOutputBluetooth() ? 0.18 : 0.12
+        if let applied = lastAppliedSystemVolume, abs(current - applied) > manualTolerance, abs(current - original) > 0.08 {
             return
         }
 
@@ -174,6 +175,100 @@ enum CoreAudioVolume {
         }
         return transportType(of: inID) == kAudioDeviceTransportTypeBuiltIn &&
                transportType(of: outID) == kAudioDeviceTransportTypeBuiltIn
+    }
+
+    static func isDeviceBluetooth(_ deviceID: AudioDeviceID) -> Bool {
+        let t = transportType(of: deviceID)
+        return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    static func isDefaultOutputBluetooth() -> Bool {
+        guard let outID = defaultOutputDeviceID() else { return false }
+        return isDeviceBluetooth(outID)
+    }
+
+    static func isDefaultInputBluetooth() -> Bool {
+        guard let inID = defaultInputDeviceID() else { return false }
+        return isDeviceBluetooth(inID)
+    }
+
+    /// Finds the built-in MacBook microphone AudioDeviceID (if available) so Sia can keep AirPods
+    /// in high-quality A2DP stereo output while recording crisp 48kHz voice input!
+    static func builtInMicrophoneDeviceID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return nil
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &deviceIDs) == noErr else {
+            return nil
+        }
+
+        for id in deviceIDs where id != kAudioObjectUnknown {
+            guard transportType(of: id) == kAudioDeviceTransportTypeBuiltIn else { continue }
+            if hasInputChannels(deviceID: id) {
+                return id
+            }
+        }
+        return nil
+    }
+
+    static func deviceName(of deviceID: AudioDeviceID) -> String {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfName: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfName)
+        if status == noErr, let name = cfName?.takeRetainedValue() as String? {
+            return name
+        }
+        return "Audio Device"
+    }
+
+    @discardableResult
+    static func setInputDevice(_ deviceID: AudioDeviceID, on audioUnit: AudioUnit) -> Bool {
+        var id = deviceID
+        let status = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &id,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        return status == noErr
+    }
+
+    private static func hasInputChannels(deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr,
+              dataSize >= MemoryLayout<AudioBufferList>.size else {
+            return false
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, rawPtr) == noErr else {
+            return false
+        }
+        let bufferList = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
     }
 
     private static func transportType(of deviceID: AudioDeviceID) -> UInt32 {

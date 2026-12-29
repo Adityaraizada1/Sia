@@ -66,18 +66,28 @@ final class SoundFX {
 
     private func ensureEngineRunning() {
         if !isSetup {
-            engine.stop()
+            if player.isPlaying { player.stop() }
+            if engine.isRunning { engine.stop() }
             engine.reset()
             if !engine.attachedNodes.contains(player) {
                 engine.attach(player)
             }
+            // Connect player -> mainMixerNode using buffer's 44.1kHz mono format; mainMixerNode handles
+            // automatic sample-rate conversion to whatever AirPods / Bluetooth / Built-in output rate is active!
             engine.connect(player, to: engine.mainMixerNode, format: format)
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
             engine.mainMixerNode.outputVolume = 0.26
             engine.prepare()
             isSetup = true
         }
         if !engine.isRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+            } catch {
+                // Force clean rebuild on next chime (handles AirPods A2DP/HFP route transitions)
+                isSetup = false
+                return
+            }
         }
         if !player.isPlaying {
             player.play()

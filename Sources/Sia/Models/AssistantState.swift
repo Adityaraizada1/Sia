@@ -338,6 +338,11 @@ final class SiaSettings: ObservableObject {
     @Published var markdownNotesFolderPath: String {
         didSet { UserDefaults.standard.set(markdownNotesFolderPath, forKey: "sia.markdownNotesFolderPath") }
     }
+    /// Keeps AirPods / Bluetooth headphones in crystal-clear A2DP stereo by using the built-in MacBook mic
+    /// for voice input instead of forcing AirPods into muffled mono HFP/SCO mode.
+    @Published var preferBuiltInMicWithBluetooth: Bool {
+        didSet { UserDefaults.standard.set(preferBuiltInMicWithBluetooth, forKey: "sia.preferBuiltInMicWithBluetooth") }
+    }
 
     private init() {
         let d = UserDefaults.standard
@@ -371,6 +376,7 @@ final class SiaSettings: ObservableObject {
         self.visionModelOverride = d.string(forKey: "sia.visionModelOverride") ?? ""
         self.syncNotesToAppleNotes = d.bool(forKey: "sia.syncNotesToAppleNotes")
         self.markdownNotesFolderPath = d.string(forKey: "sia.markdownNotesFolderPath") ?? ""
+        self.preferBuiltInMicWithBluetooth = d.object(forKey: "sia.preferBuiltInMicWithBluetooth") as? Bool ?? true
     }
 
     /// Extracted core AI name from wakePhrase (e.g. "hey sia" -> "sia").

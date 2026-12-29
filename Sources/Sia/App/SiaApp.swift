@@ -23,6 +23,8 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
     private var hasLaunchedOnce = false
+    private lazy var idleStatusIcon: NSImage = Self.makeSiaMenuBarIcon(active: false)
+    private lazy var activeStatusIcon: NSImage = Self.makeSiaMenuBarIcon(active: true)
 
     private let coordinator = SiaCoordinator.shared
     private let permissions = PermissionsManager.shared
@@ -35,9 +37,11 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         coordinator.start()
 
         coordinator.$phase
+            .map(\.isActive)
+            .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] phase in
-                self?.updateMenuBarIcon(for: phase)
+            .sink { [weak self] active in
+                self?.updateMenuBarIcon(active: active)
             }
             .store(in: &cancellables)
 
@@ -157,12 +161,15 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         openSettingsWindow()
     }
 
-    // MARK: - Top Status Bar Iris Icon & Pop-Up
+    // MARK: - Top Status Bar Icon & Pop-Up
 
     private func setupMenuBar() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Use fixed squareLength so the status item NEVER shifts or glitches neighboring menu bar icons!
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = Self.makeSiaMenuBarIcon(active: false)
+            button.image = idleStatusIcon
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
             button.toolTip = "Sia — Say “Sia” / “Hey Sia”, click Dock icon, or press ⌥⌥"
             button.action = #selector(togglePopover(_:))
             button.target = self
@@ -188,45 +195,55 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         popover = pop
     }
 
-    private func updateMenuBarIcon(for phase: AssistantPhase) {
+    private func updateMenuBarIcon(active: Bool) {
         guard let button = statusItem?.button else { return }
-        button.image = Self.makeSiaMenuBarIcon(active: phase.isActive)
+        let target = active ? activeStatusIcon : idleStatusIcon
+        if button.image !== target {
+            button.image = target
+        }
     }
 
-    /// Custom-crafted minimalist monochrome vector icon (concentric Sia iris orb) — crisp on Retina displays.
+    /// Pre-rendered bitmap-backed monochrome template icon (crisp on macOS Liquid Glass & Retina menu bars,
+    /// with identical fixed 18×18 bounds and pure solid alpha so template compositing never glitches).
     private static func makeSiaMenuBarIcon(active: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { rect in
-            let center = NSPoint(x: rect.midX, y: rect.midY)
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 36,
+            pixelsHigh: 36,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )
 
-            let outerRadius: CGFloat = active ? 7.4 : 6.8
-            let outerRing = NSBezierPath(
-                ovalIn: NSRect(
-                    x: center.x - outerRadius,
-                    y: center.y - outerRadius,
-                    width: outerRadius * 2,
-                    height: outerRadius * 2
-                )
-            )
-            outerRing.lineWidth = active ? 1.55 : 1.35
-            NSColor.black.withAlphaComponent(active ? 1.0 : 0.92).setStroke()
-            outerRing.stroke()
+        if let rep {
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                ctx.shouldAntialias = true
+                NSColor.clear.setFill()
+                NSRect(origin: .zero, size: size).fill()
 
-            if active {
-                let midRadius: CGFloat = 4.6
-                let midRing = NSBezierPath(
+                let center = NSPoint(x: 9.0, y: 9.0)
+                let outerRadius: CGFloat = 6.5
+                let outerRing = NSBezierPath(
                     ovalIn: NSRect(
-                        x: center.x - midRadius,
-                        y: center.y - midRadius,
-                        width: midRadius * 2,
-                        height: midRadius * 2
+                        x: center.x - outerRadius,
+                        y: center.y - outerRadius,
+                        width: outerRadius * 2,
+                        height: outerRadius * 2
                     )
                 )
-                midRing.lineWidth = 1.05
-                NSColor.black.withAlphaComponent(0.65).setStroke()
-                midRing.stroke()
+                outerRing.lineWidth = active ? 1.75 : 1.45
+                NSColor.black.setStroke()
+                outerRing.stroke()
 
-                let coreRadius: CGFloat = 2.3
+                let coreRadius: CGFloat = active ? 3.2 : 2.3
                 let core = NSBezierPath(
                     ovalIn: NSRect(
                         x: center.x - coreRadius,
@@ -237,30 +254,22 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
                 )
                 NSColor.black.setFill()
                 core.fill()
-            } else {
-                let coreRadius: CGFloat = 2.65
-                let core = NSBezierPath(
-                    ovalIn: NSRect(
-                        x: center.x - coreRadius,
-                        y: center.y - coreRadius,
-                        width: coreRadius * 2,
-                        height: coreRadius * 2
-                    )
-                )
-                NSColor.black.setFill()
-                core.fill()
-
-                let arc = NSBezierPath()
-                arc.appendArc(withCenter: center, radius: 4.8, startAngle: 20, endAngle: 125, clockwise: false)
-                arc.lineWidth = 1.0
-                arc.lineCapStyle = .round
-                NSColor.black.withAlphaComponent(0.55).setStroke()
-                arc.stroke()
             }
-            return true
+            NSGraphicsContext.restoreGraphicsState()
+
+            let img = NSImage(size: size)
+            img.addRepresentation(rep)
+            img.isTemplate = true
+            return img
         }
-        image.isTemplate = true
-        return image
+
+        // Safe SF Symbol fallback
+        let symbol = NSImage(
+            systemSymbolName: active ? "waveform.circle.fill" : "waveform.circle",
+            accessibilityDescription: "Sia"
+        ) ?? NSImage(size: size)
+        symbol.isTemplate = true
+        return symbol
     }
 
     @objc private func togglePopover(_ sender: Any?) {

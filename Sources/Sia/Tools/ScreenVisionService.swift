@@ -28,24 +28,12 @@ final class ScreenVisionService: @unchecked Sendable {
             ?? NSWorkspace.shared.frontmostApplication?.localizedName
             ?? "Desktop"
 
-        // Check Screen Recording permission without blocking indefinitely
-        if !CGPreflightScreenCaptureAccess() {
-            _ = CGRequestScreenCaptureAccess()
-            if !CGPreflightScreenCaptureAccess() {
-                return ScreenVisionContext(
-                    appName: appName,
-                    windowTitle: "",
-                    jpegBase64: nil,
-                    ocrText: "",
-                    permissionDenied: true
-                )
-            }
-        }
-
         var capturedImage: CGImage?
         var windowTitle = ""
 
-        // Primary path: native macOS ScreenCaptureKit (fast, GPU-accelerated, crisp Retina capture)
+        // Primary path: try native macOS ScreenCaptureKit DIRECTLY!
+        // NOTE: Do NOT early-abort on CGPreflightScreenCaptureAccess(), because macOS 15+ caches
+        // CGPreflight as false for the entire process lifetime even after permission is toggled ON!
         if let scResult = await captureWithScreenCaptureKit(targetPID: targetApp?.processIdentifier, fullScreen: fullScreen) {
             capturedImage = scResult.image
             windowTitle = scResult.windowTitle
@@ -57,12 +45,16 @@ final class ScreenVisionService: @unchecked Sendable {
         }
 
         guard let cgImage = capturedImage else {
+            // Only now prompt macOS if capture genuinely failed due to missing Screen Recording permission
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
             return ScreenVisionContext(
                 appName: appName,
                 windowTitle: windowTitle,
                 jpegBase64: nil,
                 ocrText: "",
-                permissionDenied: !CGPreflightScreenCaptureAccess()
+                permissionDenied: true
             )
         }
 

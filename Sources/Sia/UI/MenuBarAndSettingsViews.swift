@@ -396,10 +396,26 @@ struct SettingsView: View {
 
                 Toggle("Auto-lower YouTube & video volume when summoned", isOn: $settings.autoDuckMedia)
 
+                Toggle("AirPods Stereo Mode (use MacBook mic to keep AirPods in stereo)", isOn: Binding(
+                    get: { settings.preferBuiltInMicWithBluetooth },
+                    set: {
+                        settings.preferBuiltInMicWithBluetooth = $0
+                        coordinator.voiceEngine.stopAll()
+                        coordinator.refreshWakeWordState()
+                    }
+                ))
+
                 TextField("Wake Phrase", text: $settings.wakePhrase)
                     .textFieldStyle(.roundedBorder)
                 HStack(spacing: 6) {
-                    Text("Speech Locale:")
+                    Text("Input:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(coordinator.voiceEngine.activeInputDeviceName)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("·")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(coordinator.voiceEngine.activeLocaleIdentifier)
@@ -407,7 +423,7 @@ struct SettingsView: View {
                         .foregroundStyle(.primary)
                     if !coordinator.voiceEngine.lastHeardStandbySnippet.isEmpty {
                         Spacer()
-                        Text("Last heard: “\(coordinator.voiceEngine.lastHeardStandbySnippet)”")
+                        Text("Last: “\(coordinator.voiceEngine.lastHeardStandbySnippet)”")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -745,14 +761,31 @@ struct SettingsView: View {
                     }
                 }
 
-                HStack {
-                    Spacer()
-                    Button("Re-check & Restart Monitors") {
-                        permissions.refresh()
-                        coordinator.restartHotkeyMonitor()
-                        coordinator.refreshWakeWordState()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Tip: If a permission toggle already looks ON in System Settings after rebuilding Sia, click Reset Stale Entries, re-enable Sia, and click Relaunch Sia.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        Button("Reset Stale Entries") {
+                            permissions.resetStaleTCCEntries()
+                        }
+                        .controlSize(.small)
+
+                        Button("Relaunch Sia") {
+                            permissions.relaunchApp()
+                        }
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button("Re-check & Restart Monitors") {
+                            permissions.refresh()
+                            coordinator.restartHotkeyMonitor()
+                            coordinator.refreshWakeWordState()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
                 .padding(.top, 4)
             }

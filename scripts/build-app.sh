@@ -62,9 +62,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.0.1</string>
     <key>CFBundleVersion</key>
-    <string>13</string>
+    <string>14</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -87,6 +87,16 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+SIGN_ID="${SIA_CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Sia Local Dev[^"]*\)".*/\1/p; s/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+if [ -n "$SIGN_ID" ]; then
+  echo "Signing $APP_BUNDLE with identity: $SIGN_ID"
+  codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
+else
+  echo "Signing $APP_BUNDLE (ad-hoc)..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 echo "Built $APP_BUNDLE successfully!"

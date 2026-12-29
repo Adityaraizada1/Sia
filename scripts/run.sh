@@ -11,8 +11,7 @@ sleep 0.6
 
 echo "Installing Sia.app into /Applications..."
 rm -rf /Applications/Sia.app
-cp -R "$ROOT_DIR/build/Sia.app" /Applications/Sia.app
-codesign --force --deep --sign - /Applications/Sia.app >/dev/null 2>&1 || true
+ditto "$ROOT_DIR/build/Sia.app" /Applications/Sia.app
 
 echo "Launching /Applications/Sia.app..."
 open -a /Applications/Sia.app

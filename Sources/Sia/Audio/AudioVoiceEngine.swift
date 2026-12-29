@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
 import Speech
 import Combine
 
@@ -55,6 +55,7 @@ final class AudioVoiceEngine: ObservableObject {
     @Published private(set) var micStatusMessage: String = "Mic off"
     @Published private(set) var activeLocaleIdentifier: String = "en-US"
     @Published private(set) var lastHeardStandbySnippet: String = ""
+    @Published private(set) var activeInputDeviceName: String = "Default Mic"
 
     var onWakeWordDetected: ((String?) -> Void)?
     var onBargeInDetected: ((String?) -> Void)?
@@ -67,6 +68,9 @@ final class AudioVoiceEngine: ObservableObject {
     private var audioEngine = AVAudioEngine()
     private var silentOutputSource: AVAudioSourceNode?
     private var voiceProcessingActive = false
+    private var usingBuiltInMicOverride = false
+    private var engineLastStartedAt: Date = .distantPast
+    private var configChangeWorkItem: DispatchWorkItem?
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -228,13 +232,16 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
-    /// Lightweight barge-in listener while Sia is speaking (only enabled when Hardware AEC is active
-    /// so Sia's own TTS voice is subtracted out and won't self-interrupt).
+    /// Lightweight barge-in listener while Sia is speaking.
+    /// Enabled when built-in Hardware AEC is active OR when output is AirPods/Bluetooth headphones
+    /// paired with the built-in MacBook mic (zero speaker bleed into the mic!).
     func startBargeInMonitor() {
+        let acousticIsolationOK = CoreAudioVolume.isUsingBuiltInSpeakersAndMic() ||
+            (CoreAudioVolume.isDefaultOutputBluetooth() && usingBuiltInMicOverride)
         guard settings.voiceBargeInEnabled,
               PermissionsManager.shared.microphoneGranted,
               PermissionsManager.shared.speechRecognitionGranted,
-              CoreAudioVolume.isUsingBuiltInSpeakersAndMic() else {
+              acousticIsolationOK else {
             return
         }
         if speechRecognizer == nil || speechRecognizer?.isAvailable == false {
@@ -295,14 +302,34 @@ final class AudioVoiceEngine: ObservableObject {
         audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
 
+        // AirPods / Bluetooth Stereo Protection:
+        // When wearing AirPods on a MacBook, opening the AirPods Bluetooth mic forces AirPods out of
+        // high-quality A2DP stereo into muffled 16kHz mono HFP/SCO and triggers audio route glitches.
+        // Binding input to the built-in MacBook mic keeps AirPods in crisp stereo while capturing 48kHz voice!
+        usingBuiltInMicOverride = false
+        let bluetoothActive = CoreAudioVolume.isDefaultOutputBluetooth() || CoreAudioVolume.isDefaultInputBluetooth()
+        if bluetoothActive,
+           settings.preferBuiltInMicWithBluetooth,
+           let builtInMicID = CoreAudioVolume.builtInMicrophoneDeviceID(),
+           let inputAU = inputNode.audioUnit {
+            if CoreAudioVolume.setInputDevice(builtInMicID, on: inputAU) {
+                usingBuiltInMicOverride = true
+                activeInputDeviceName = "\(CoreAudioVolume.deviceName(of: builtInMicID)) (AirPods Stereo)"
+            }
+        }
+        if !usingBuiltInMicOverride {
+            if let defIn = CoreAudioVolume.defaultInputDeviceID() {
+                activeInputDeviceName = CoreAudioVolume.deviceName(of: defIn)
+            } else {
+                activeInputDeviceName = "Default Mic"
+            }
+        }
+
         // Enable Apple's factory-calibrated 3-mic beamforming + 6-speaker system-wide Hardware Acoustic
-        // Echo Cancellation (VoiceProcessingIO) when using built-in MacBook speakers & mic!
-        // CRITICAL: Attach a silent AVAudioSourceNode -> mainMixerNode (vol 0) -> outputNode so VPIO's
-        // downlink clock stays valid (zero Error 560541551 faults!) and actively subtracts YouTube/video
-        // speaker audio from the microphone before SFSpeechRecognizer ever sees it.
+        // Echo Cancellation (VoiceProcessingIO) ONLY when using built-in MacBook speakers & mic!
         // Skip on Bluetooth headphones so A2DP stereo quality is never downgraded to mono HFP.
         voiceProcessingActive = false
-        if CoreAudioVolume.isUsingBuiltInSpeakersAndMic() {
+        if !bluetoothActive && CoreAudioVolume.isUsingBuiltInSpeakersAndMic() {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
                 if #available(macOS 14.0, *) {
@@ -344,16 +371,31 @@ final class AudioVoiceEngine: ObservableObject {
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw NSError(domain: "SiaAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Default MacBook microphone unavailable."])
+            throw NSError(domain: "SiaAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone format unavailable during route switch."])
         }
 
         let bridge = tapBridge
         let useSingleChannelExtract = voiceProcessingActive
+        // Pre-build a format converter if Bluetooth HFP delivers non-Float32 or interleaved buffers
+        let monoTargetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: inputFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+        let needsConverter = (inputFormat.commonFormat != .pcmFormatFloat32 || inputFormat.isInterleaved)
+        let formatConverter: AVAudioConverter? = (needsConverter && monoTargetFormat != nil)
+            ? AVAudioConverter(from: inputFormat, to: monoTargetFormat!)
+            : nil
+
         // Install 1024-frame tap and always extract a clean 1-channel mono Float32 PCM buffer for SFSpeechRecognizer.
-        // When VPIO is active, all channels are identical copies of Apple's 1ch echo-cancelled voice output,
-        // so copying channel 0 gives pure echo-cancelled mono audio with zero converter overhead.
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            let monoBuffer = Self.makeMonoBuffer(from: buffer, channelZeroOnly: useSingleChannelExtract)
+            let monoBuffer = Self.makeMonoBuffer(
+                from: buffer,
+                channelZeroOnly: useSingleChannelExtract,
+                converter: formatConverter,
+                targetFormat: monoTargetFormat
+            )
             bridge.appendIfActive(monoBuffer)
             let (rms, bands) = Self.computeAudioMetrics(from: monoBuffer)
             Task { @MainActor [weak self] in
@@ -378,8 +420,9 @@ final class AudioVoiceEngine: ObservableObject {
 
         audioEngine.prepare()
         try audioEngine.start()
-        NSLog("[Sia Audio] Engine started cleanly: %dch -> 1ch mono @ %.0f Hz | Hardware AEC: %@ (locale: %@)",
-              inputFormat.channelCount, inputFormat.sampleRate, voiceProcessingActive ? "ON" : "OFF", activeLocaleIdentifier)
+        engineLastStartedAt = Date()
+        NSLog("[Sia Audio] Engine started cleanly: %@ (%dch -> 1ch mono @ %.0f Hz) | Hardware AEC: %@ (locale: %@)",
+              activeInputDeviceName, inputFormat.channelCount, inputFormat.sampleRate, voiceProcessingActive ? "ON" : "OFF", activeLocaleIdentifier)
     }
 
     private func stopAudioEngineCompletely() {
@@ -415,7 +458,7 @@ final class AudioVoiceEngine: ObservableObject {
         recognitionTask = nil
     }
 
-    private func startRecognitionSession(forStandby: Bool) {
+    private func startRecognitionSession(forStandby: Bool, isRetry: Bool = false) {
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             micStatusMessage = "Speech recognizer unavailable"
             if !forStandby {
@@ -427,6 +470,16 @@ final class AudioVoiceEngine: ObservableObject {
         do {
             try ensureAudioEngineRunning()
         } catch {
+            // During AirPods/Bluetooth SCO handoff, sampleRate can briefly report 0 for ~300ms;
+            // retry cleanly once before cancelling so AirPods work reliably on the first try!
+            if !isRetry {
+                let retryToken = sessionToken
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    guard let self, self.sessionToken == retryToken, self.mode != .stopped else { return }
+                    self.startRecognitionSession(forStandby: forStandby, isRetry: true)
+                }
+                return
+            }
             micStatusMessage = "Mic error: \(error.localizedDescription)"
             if !forStandby {
                 onActiveListeningCancelled?()
@@ -553,19 +606,31 @@ final class AudioVoiceEngine: ObservableObject {
     }
 
     private func handleAudioConfigurationChange() {
-        switch mode {
-        case .wakeWordStandby:
-            stopAudioEngineCompletely()
-            startWakeWordStandby()
-        case .bargeInMonitor:
-            stopAudioEngineCompletely()
-            startBargeInMonitor()
-        case .activeListening(let ptt):
-            stopAudioEngineCompletely()
-            startActiveListening(pushToTalk: ptt)
-        case .stopped:
-            stopAudioEngineCompletely()
+        // Ignore self-induced route change notifications immediately after starting AVAudioEngine
+        // (eliminates the Bluetooth AirPods A2DP <-> HFP infinite restart loop!).
+        if Date().timeIntervalSince(engineLastStartedAt) < 0.9 {
+            return
         }
+
+        configChangeWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            switch self.mode {
+            case .wakeWordStandby:
+                self.stopAudioEngineCompletely()
+                self.startWakeWordStandby()
+            case .bargeInMonitor:
+                self.stopAudioEngineCompletely()
+                self.startBargeInMonitor()
+            case .activeListening(let ptt):
+                self.stopAudioEngineCompletely()
+                self.startActiveListening(pushToTalk: ptt)
+            case .stopped:
+                self.stopAudioEngineCompletely()
+            }
+        }
+        configChangeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: work)
     }
 
     // MARK: - First-Try Instant Wake Detection & Active Transcript Logic
@@ -803,13 +868,36 @@ final class AudioVoiceEngine: ObservableObject {
     // MARK: - Clean Multi-Channel -> Mono Downmix & Real-Time Audio Level
 
     /// Extracts a clean 1-channel mono Float32 PCM buffer for maximum SFSpeechRecognizer accuracy.
-    /// When `channelZeroOnly` is true (VPIO echo-cancelled output where all channels are identical mono copies),
-    /// copies channel 0 directly; otherwise averages multi-channel mic inputs cleanly.
-    private static func makeMonoBuffer(from buffer: AVAudioPCMBuffer, channelZeroOnly: Bool) -> AVAudioPCMBuffer {
+    /// Supports Built-In multi-channel mics, VPIO echo-cancelled output, AND Bluetooth/AirPods HFP formats
+    /// (16kHz/24kHz/Int16/interleaved) via AVAudioConverter fallback.
+    private static func makeMonoBuffer(
+        from buffer: AVAudioPCMBuffer,
+        channelZeroOnly: Bool,
+        converter: AVAudioConverter? = nil,
+        targetFormat: AVAudioFormat? = nil
+    ) -> AVAudioPCMBuffer {
+        if let converter, let targetFormat,
+           let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: buffer.frameLength) {
+            var error: NSError?
+            var provided = false
+            converter.convert(to: converted, error: &error) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            if error == nil, converted.frameLength > 0 {
+                return converted
+            }
+        }
+
         let chCount = Int(buffer.format.channelCount)
         guard chCount > 1,
               let src = buffer.floatChannelData,
-              let monoFormat = AVAudioFormat(
+              let monoFormat = targetFormat ?? AVAudioFormat(
                   commonFormat: .pcmFormatFloat32,
                   sampleRate: buffer.format.sampleRate,
                   channels: 1,
