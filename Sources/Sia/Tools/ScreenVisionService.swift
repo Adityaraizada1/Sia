@@ -45,10 +45,8 @@ final class ScreenVisionService: @unchecked Sendable {
         }
 
         guard let cgImage = capturedImage else {
-            // Only now prompt macOS if capture genuinely failed due to missing Screen Recording permission
-            if !CGPreflightScreenCaptureAccess() {
-                _ = CGRequestScreenCaptureAccess()
-            }
+            // Do NOT fire a duplicate CGRequestScreenCaptureAccess() popup (ScreenCaptureKit already
+            // handles TCC prompting when needed). Simply report denial cleanly.
             return ScreenVisionContext(
                 appName: appName,
                 windowTitle: windowTitle,

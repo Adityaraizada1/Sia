@@ -3,7 +3,6 @@ import AVFoundation
 import Speech
 import ApplicationServices
 import CoreGraphics
-import ScreenCaptureKit
 import EventKit
 import AppKit
 
@@ -19,7 +18,6 @@ final class PermissionsManager: ObservableObject {
     @Published var remindersGranted: Bool = false
 
     private var pollTimer: Timer?
-    private var isProbingScreenLive = false
 
     var allCorePermissionsGranted: Bool {
         microphoneGranted && speechRecognitionGranted && accessibilityGranted
@@ -29,44 +27,18 @@ final class PermissionsManager: ObservableObject {
         refresh()
     }
 
+    /// 100% silent, non-prompting status check (NEVER triggers system permission popups).
     func refresh() {
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechRecognitionGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
         accessibilityGranted = AXIsProcessTrusted()
-
-        if CGPreflightScreenCaptureAccess() {
-            screenRecordingGranted = true
-        } else {
-            // On macOS 15+, CGPreflightScreenCaptureAccess() stays stale as false until app relaunch
-            // even after permission is toggled ON in System Settings. Probe ScreenCaptureKit live!
-            probeScreenRecordingLive()
-        }
+        screenRecordingGranted = CGPreflightScreenCaptureAccess()
 
         let calStatus = EKEventStore.authorizationStatus(for: .event)
         calendarGranted = (calStatus == .fullAccess)
 
         let remStatus = EKEventStore.authorizationStatus(for: .reminder)
         remindersGranted = (remStatus == .fullAccess)
-    }
-
-    /// Live ScreenCaptureKit check that accurately detects Screen Recording permission even before relaunch.
-    func probeScreenRecordingLive() {
-        guard !isProbingScreenLive else { return }
-        isProbingScreenLive = true
-        Task { [weak self] in
-            defer { Task { @MainActor in self?.isProbingScreenLive = false } }
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                let granted = !content.displays.isEmpty
-                await MainActor.run {
-                    self?.screenRecordingGranted = granted || CGPreflightScreenCaptureAccess()
-                }
-            } catch {
-                await MainActor.run {
-                    self?.screenRecordingGranted = CGPreflightScreenCaptureAccess()
-                }
-            }
-        }
     }
 
     func startPolling() {
@@ -112,12 +84,12 @@ final class PermissionsManager: ObservableObject {
     @discardableResult
     func requestScreenRecordingPrompt() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
-        let granted = CGRequestScreenCaptureAccess()
-        if granted || CGPreflightScreenCaptureAccess() {
+        if CGPreflightScreenCaptureAccess() {
             screenRecordingGranted = true
             return true
         }
-        probeScreenRecordingLive()
+        let granted = CGRequestScreenCaptureAccess()
+        screenRecordingGranted = granted || CGPreflightScreenCaptureAccess()
         return screenRecordingGranted
     }
 
