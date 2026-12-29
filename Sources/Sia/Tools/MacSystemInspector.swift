@@ -108,16 +108,24 @@ final class MacSystemInspector {
         appCacheLock.unlock()
 
         let fm = FileManager.default
+        // NOTE: Do NOT scan /System/Library/CoreServices — it contains internal helpers like
+        // Archive Utility.app that should never be fuzzy-matched when launching user apps!
         let searchRoots: [URL] = [
             URL(fileURLWithPath: "/Applications"),
             URL(fileURLWithPath: "/System/Applications"),
             URL(fileURLWithPath: "/System/Applications/Utilities"),
-            URL(fileURLWithPath: "/System/Library/CoreServices"),
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         ]
 
         var found: [(name: String, url: URL)] = []
         var seenPaths = Set<String>()
+
+        // Explicitly include Finder (safe user-facing CoreServices app)
+        let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        if fm.fileExists(atPath: finderURL.path) {
+            seenPaths.insert(finderURL.path)
+            found.append(("Finder", finderURL))
+        }
 
         for root in searchRoots {
             guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
@@ -192,16 +200,32 @@ final class MacSystemInspector {
         if let compact = apps.first(where: { $0.name.lowercased().replacingOccurrences(of: " ", with: "") == compactTarget }) {
             return compact
         }
-        // 3. Prefix match (e.g. "Visual Studio" -> "Visual Studio Code")
-        if let prefix = apps.first(where: { $0.name.lowercased().hasPrefix(targetLower) }) {
+        // For fuzzy matches below, require at least 3 characters AND word-boundary alignment
+        // so short words like "arc" NEVER fuzzy-match "Archive Utility" or unrelated apps!
+        guard targetLower.count >= 3 else { return nil }
+
+        // 3. Whole-word prefix match (e.g. "Visual Studio" -> "Visual Studio Code", "Arc" -> "Arc Browser", NOT "Archive")
+        if let prefix = apps.first(where: { app in
+            let lower = app.name.lowercased()
+            return lower.hasPrefix(targetLower + " ") || lower.hasPrefix(targetLower + ".")
+        }) {
             return prefix
         }
-        // 4. Contains match (e.g. "Chrome" -> "Google Chrome", "Resolve" -> "DaVinci Resolve")
-        if let contains = apps.first(where: { $0.name.lowercased().contains(targetLower) }) {
+        // 4. Whole-word contains match (e.g. "Chrome" -> "Google Chrome", "Resolve" -> "DaVinci Resolve")
+        let escaped = NSRegularExpression.escapedPattern(for: targetLower)
+        if let wordRegex = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive]),
+           let contains = apps.first(where: { app in
+               wordRegex.firstMatch(in: app.name, range: NSRange(app.name.startIndex..., in: app.name)) != nil
+           }) {
             return contains
         }
-        // 5. Reverse contains match (if user spoke a slightly longer phrase)
-        if let reverse = apps.first(where: { $0.name.count >= 4 && targetLower.contains($0.name.lowercased()) }) {
+        // 5. Reverse whole-word contains match (if user spoke a slightly longer phrase)
+        if let reverse = apps.first(where: { app in
+            guard app.name.count >= 4 else { return false }
+            let appEsc = NSRegularExpression.escapedPattern(for: app.name.lowercased())
+            guard let r = try? NSRegularExpression(pattern: "\\b\(appEsc)\\b", options: [.caseInsensitive]) else { return false }
+            return r.firstMatch(in: targetLower, range: NSRange(targetLower.startIndex..., in: targetLower)) != nil
+        }) {
             return reverse
         }
         return nil
@@ -498,8 +522,10 @@ final class MacSystemInspector {
     private func openURL(_ urlString: String, inBrowser browser: String) async -> Bool {
         guard let targetURL = URL(string: urlString) else { return false }
 
-        // Prefer native NSWorkspace open([url], withApplicationAt:) for rock-solid activation
-        if let browserMatch = findApplicationURL(matching: browser) {
+        // Only open with a verified installed web browser — NEVER pass an https:// URL to a non-browser app!
+        let knownBrowserBundleHints = ["chrome", "safari", "arc", "brave", "firefox", "edge", "opera", "vivaldi", "zen", "chromium"]
+        if let browserMatch = findApplicationURL(matching: browser),
+           knownBrowserBundleHints.contains(where: { browserMatch.name.lowercased().contains($0) }) {
             let ok: Bool = await withCheckedContinuation { continuation in
                 DispatchQueue.main.async {
                     let config = NSWorkspace.OpenConfiguration()
@@ -517,10 +543,7 @@ final class MacSystemInspector {
             if ok { return true }
         }
 
-        // Secondary fallback via `/usr/bin/open -a`
-        let res = runProcess("/usr/bin/open", arguments: ["-a", browser, urlString])
-        if res.exitCode == 0 { return true }
-
+        // Clean fallback to user's macOS default web browser
         return await MainActor.run {
             NSWorkspace.shared.open(targetURL)
         }

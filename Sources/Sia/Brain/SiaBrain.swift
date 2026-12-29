@@ -1298,11 +1298,42 @@ final class SiaBrain: ObservableObject {
     }
 
     private func detectBrowser(in lower: String) -> String? {
-        if lower.contains("chrome") { return "Google Chrome" }
-        if lower.contains("safari") { return "Safari" }
-        if lower.contains("arc") { return "Arc" }
-        if lower.contains("brave") { return "Brave Browser" }
-        if lower.contains("firefox") { return "Firefox" }
+        // Strict word-boundary matching so "search" NEVER matches "arc" (which previously launched Archive Utility!)
+        let checks: [(pattern: String, browser: String)] = [
+            (#"\b(?:google\s+)?chrome\b"#, "Google Chrome"),
+            (#"\bsafari\b"#, "Safari"),
+            (#"\b(?:in|on|using|with|open|launch)\s+arc\b|\barc\s+browser\b"#, "Arc"),
+            (#"\bbrave(?:\s+browser)?\b"#, "Brave Browser"),
+            (#"\bfirefox\b"#, "Firefox"),
+            (#"\bmicrosoft\s+edge\b|\bedge\s+browser\b"#, "Microsoft Edge")
+        ]
+        let nsRange = NSRange(lower.startIndex..., in: lower)
+        for item in checks {
+            if let regex = try? NSRegularExpression(pattern: item.pattern, options: [.caseInsensitive]),
+               regex.firstMatch(in: lower, range: nsRange) != nil {
+                return item.browser
+            }
+        }
+        return nil
+    }
+
+    /// Detects an explicit browser destination clause like "in Chrome" or "on Safari" for web searches.
+    private func detectExplicitBrowserDestination(in lower: String) -> String? {
+        let checks: [(pattern: String, browser: String)] = [
+            (#"\b(?:in|on|using|with)\s+(?:google\s+)?chrome\b"#, "Google Chrome"),
+            (#"\b(?:in|on|using|with)\s+safari\b"#, "Safari"),
+            (#"\b(?:in|on|using|with)\s+arc(?:\s+browser)?\b"#, "Arc"),
+            (#"\b(?:in|on|using|with)\s+brave(?:\s+browser)?\b"#, "Brave Browser"),
+            (#"\b(?:in|on|using|with)\s+firefox\b"#, "Firefox"),
+            (#"\b(?:in|on|using|with)\s+(?:microsoft\s+)?edge\b"#, "Microsoft Edge")
+        ]
+        let nsRange = NSRange(lower.startIndex..., in: lower)
+        for item in checks {
+            if let regex = try? NSRegularExpression(pattern: item.pattern, options: [.caseInsensitive]),
+               regex.firstMatch(in: lower, range: nsRange) != nil {
+                return item.browser
+            }
+        }
         return nil
     }
 
@@ -1447,7 +1478,7 @@ final class SiaBrain: ObservableObject {
     private func extractExplicitWebSearch(from prompt: String) -> (query: String, explicitBrowser: String?)? {
         let stripped = stripConversationalLeadIn(prompt)
         let lower = stripped.lowercased()
-        let explicitBrowser = detectBrowser(in: lower)
+        let explicitBrowser = detectExplicitBrowserDestination(in: lower)
 
         let prefixPatterns = [
             #"(?i)^(?:go\s+and\s+)?(?:search|look\s+up|find)\s+(?:on\s+the\s+web|on\s+web|the\s+web|web|online|on\s+the\s+internet|on\s+internet|on\s+google)\s+(?:for\s+|about\s+)?(.+)$"#,
