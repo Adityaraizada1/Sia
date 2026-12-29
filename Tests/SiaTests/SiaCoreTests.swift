@@ -58,12 +58,37 @@ final class SiaCoreTests: XCTestCase {
     func testScreenVisionClassifier() {
         XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Hey Sia, look at my screen and explain this error"))
         XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Summarize this page"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Summarize the window"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Summarize the article"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Summarize the current page"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("What is this article about?"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Explain the code in this window"))
         XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Extract text from my screen"))
         XCTAssertTrue(SiaIntentParsers.wantsScreenOCRCopyOnly("Copy text from my screen"))
 
-        // Explicit screenshot capture must NOT be hijacked by Vision Q&A
+        // Explicit screenshot capture & notes must NOT be hijacked by Vision Q&A
         XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Take a screenshot"))
         XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Capture my screen"))
+        XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Read my notes"))
+    }
+
+    // MARK: - Voice Dismiss Command Tests
+
+    func testVoiceDismissCommands() {
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("close"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("close the popup"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("close pop up"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("dismiss"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("stop listening"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("never mind"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("that's all"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("thanks Sia"))
+        XCTAssertTrue(SiaIntentParsers.isVoiceDismissCommand("bye"))
+
+        // Closing another app must NOT be treated as dismissing Sia
+        XCTAssertFalse(SiaIntentParsers.isVoiceDismissCommand("close Spotify"))
+        XCTAssertFalse(SiaIntentParsers.isVoiceDismissCommand("close Google Chrome"))
+        XCTAssertFalse(SiaIntentParsers.isVoiceDismissCommand("summarize the article"))
     }
 
     // MARK: - Selected-Text Assistant Tests
@@ -100,6 +125,10 @@ final class SiaCoreTests: XCTestCase {
         XCTAssertEqual(
             SiaIntentParsers.parseAppleEcosystemIntent(from: "Add buy coffee beans to my reminders"),
             .createReminder(title: "buy coffee beans", dueDate: nil)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Remind me to buy milk"),
+            .createReminder(title: "buy milk", dueDate: nil)
         )
         XCTAssertEqual(
             SiaIntentParsers.parseAppleEcosystemIntent(from: "Save to Apple Notes call Alex about the release"),

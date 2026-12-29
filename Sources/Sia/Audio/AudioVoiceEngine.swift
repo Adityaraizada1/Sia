@@ -58,7 +58,7 @@ final class AudioVoiceEngine: ObservableObject {
     @Published private(set) var activeInputDeviceName: String = "Default Mic"
 
     var onWakeWordDetected: ((String?) -> Void)?
-    var onBargeInDetected: ((String?) -> Void)?
+    var onBargeInDetected: ((String?, Bool) -> Void)?
     var onActiveTranscriptFinished: ((String) -> Void)?
     var onActiveListeningCancelled: (() -> Void)?
 
@@ -686,15 +686,23 @@ final class AudioVoiceEngine: ObservableObject {
             let norm = SiaIntentParsers.normalizeForWake(bestText)
             guard !norm.isEmpty else { return }
 
-            let stopKeywords = ["stop", "wait", "cancel", "quiet", "shut up", "never mind", "nevermind", "hold on", "pause"]
+            // Explicit dismiss / stop commands close Sia immediately instead of re-entering listening!
+            let dismissKeywords = ["stop", "cancel", "close", "dismiss", "quiet", "shut up", "never mind", "nevermind", "goodbye", "bye", "thanks", "thank you"]
             let words = norm.split(separator: " ").map(String.init)
-            if stopKeywords.contains(where: { kw in
+            if dismissKeywords.contains(where: { kw in
                 if kw.contains(" ") { return norm.contains(kw) }
                 return words.contains(kw)
             }) {
                 teardownRecognitionOnly()
                 mode = .stopped
-                onBargeInDetected?(nil)
+                onBargeInDetected?(nil, true)
+                return
+            }
+
+            if words.contains("wait") || norm.contains("hold on") {
+                teardownRecognitionOnly()
+                mode = .stopped
+                onBargeInDetected?(nil, false)
                 return
             }
 
@@ -702,7 +710,7 @@ final class AudioVoiceEngine: ObservableObject {
                 teardownRecognitionOnly()
                 mode = .stopped
                 let rem = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
-                onBargeInDetected?(rem.isEmpty ? nil : rem)
+                onBargeInDetected?(rem.isEmpty ? nil : rem, false)
                 return
             }
 

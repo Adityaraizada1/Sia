@@ -36,6 +36,7 @@ final class SiaCoordinator: ObservableObject {
     private var pendingQuickDismissDelay: Double?
     private var lastResponseSuppressedFollowUp: Bool = false
     private var lastExternalApp: NSRunningApplication?
+    private var appActivationObserver: NSObjectProtocol?
     private var isHUDHovered: Bool = false
     private var isHUDInputFocused: Bool = false
     private var currentTask: Task<Void, Never>?
@@ -49,7 +50,27 @@ final class SiaCoordinator: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.historyFileURL = dir.appendingPathComponent("history.json")
         loadHistory()
+        startTrackingExternalApps()
         wireCallbacks()
+    }
+
+    /// Continuously tracks the last active non-Sia app so Menu Bar / Dock summons still know
+    /// which browser/editor window you were reading for Screen Vision & Selected-Text!
+    private func startTrackingExternalApps() {
+        captureFrontmostExternalApp()
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            if app.processIdentifier != myPID {
+                Task { @MainActor in
+                    self?.lastExternalApp = app
+                }
+            }
+        }
     }
 
     func start() {
@@ -130,9 +151,9 @@ final class SiaCoordinator: ObservableObject {
             self.handleWakeWordTriggered(remainder: remainder)
         }
 
-        voiceEngine.onBargeInDetected = { [weak self] remainder in
+        voiceEngine.onBargeInDetected = { [weak self] remainder, shouldDismiss in
             guard let self else { return }
-            self.handleVoiceBargeIn(remainder: remainder)
+            self.handleVoiceBargeIn(remainder: remainder, shouldDismiss: shouldDismiss)
         }
 
         voiceEngine.onActiveTranscriptFinished = { [weak self] transcript in
@@ -290,16 +311,22 @@ final class SiaCoordinator: ObservableObject {
         }
     }
 
-    private func handleVoiceBargeIn(remainder: String?) {
+    private func handleVoiceBargeIn(remainder: String?, shouldDismiss: Bool) {
         cancelAllTimers()
         currentTask?.cancel()
         synthesizer.stop()
         isFollowUpListening = false
 
+        if shouldDismiss {
+            SoundFX.shared.playEndListenChime()
+            dismissHUD()
+            return
+        }
+
         if let remainder, !remainder.isEmpty {
             handleSubmittedQuery(remainder)
         } else {
-            // Interrupted speech ("Stop" / "Wait" / "Sia"): stop talking and listen for the next thought!
+            // Interrupted speech ("Wait" / "Hold on" / "Sia"): stop talking and listen for the next thought!
             if settings.autoDuckMedia {
                 AudioDuckingManager.shared.duckForListening()
             }
@@ -601,6 +628,14 @@ final class SiaCoordinator: ObservableObject {
             } else {
                 pendingConfirmation = nil
             }
+        }
+
+        // Instant Voice Dismiss ("close", "close popup", "dismiss", "hide", "stop listening",
+        // "never mind", "thanks", "that's all", "bye", "done") — closes HUD immediately!
+        if SiaIntentParsers.isVoiceDismissCommand(prompt) {
+            SoundFX.shared.playEndListenChime()
+            dismissHUD()
+            return
         }
 
         activeUserPrompt = prompt

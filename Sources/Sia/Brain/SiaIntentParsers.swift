@@ -132,6 +132,50 @@ enum SiaIntentParsers {
         return noWords.contains(lower) || lower.hasPrefix("no ") || lower.hasPrefix("cancel")
     }
 
+    // MARK: - Voice Dismiss / Close HUD Classifier
+
+    /// Detects natural voice commands to dismiss Sia's HUD and stop listening immediately
+    /// (especially useful during Continuous Conversation follow-up or accidental wakes).
+    static func isVoiceDismissCommand(_ raw: String) -> Bool {
+        let stripped = stripConversationalLeadIn(raw)
+        let norm = normalizeForWake(stripped)
+        guard !norm.isEmpty else { return false }
+
+        let exactDismiss: Set<String> = [
+            "close", "close it", "close popup", "close pop up", "close the popup", "close the pop up",
+            "close sia", "close yourself", "close this", "close hud", "close overlay",
+            "dismiss", "dismiss sia", "dismiss popup", "dismiss pop up",
+            "hide", "hide sia", "hide popup", "hide pop up", "hide yourself",
+            "go away", "go to sleep", "sleep", "standby", "stand by",
+            "stop", "stop listening", "stop talking", "quiet", "be quiet", "shut up", "silence",
+            "cancel", "never mind", "nevermind", "nothing", "no nothing", "none", "nope", "no",
+            "that s all", "thats all", "that is all", "that will be all", "all done", "done",
+            "i m done", "im done", "all good", "we re good", "were good", "no thanks", "no thank you",
+            "thank you", "thanks", "thanks sia", "thank you sia", "okay thanks", "ok thanks",
+            "bye", "bye sia", "goodbye", "goodbye sia", "see you", "see ya", "exit"
+        ]
+        if exactDismiss.contains(norm) {
+            return true
+        }
+
+        // Prefix patterns with short trailing words ("never mind sia", "close the pop up please", "thanks a lot")
+        let words = norm.split(separator: " ")
+        if words.count <= 5 {
+            let patterns = [
+                #"^(?:close|hide|dismiss)\s+(?:the\s+)?(?:pop\s*up|popup|hud|assistant|sia|overlay|panel|card)(?:\s+please)?$"#,
+                #"^(?:stop\s+listening|go\s+away|go\s+to\s+sleep|never\s*mind|that'?s\s+all|i'?m\s+done)(?:\s+sia|\s+please|\s+now)?$"#,
+                #"^(?:ok|okay|alright|cool|great|got it)?\s*(?:thanks|thank you)(?:\s+so\s+much|\s+a\s+lot|\s+sia)*$"#,
+                #"^(?:good\s*bye|bye)(?:\s+sia|\s+for\s+now)?$"#
+            ]
+            for pat in patterns {
+                if norm.range(of: pat, options: .regularExpression) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // MARK: - Screen-Aware Vision Intent Classifier
 
     static func looksLikeScreenVisionQuery(_ prompt: String) -> Bool {
@@ -140,18 +184,41 @@ enum SiaIntentParsers {
         if lower.contains("take a screenshot") || lower.contains("capture screen") || lower.contains("capture my screen") || lower == "screenshot" {
             return false
         }
-        let phrases = [
-            "on my screen", "on the screen", "at my screen", "look at my screen",
-            "see my screen", "read my screen", "scan my screen", "analyze my screen",
+
+        let directPhrases = [
+            "on my screen", "on the screen", "at my screen", "at the screen", "look at my screen",
+            "look at the screen", "see my screen", "read my screen", "read the screen",
+            "scan my screen", "analyze my screen", "analyze the screen", "check my screen",
             "what's on screen", "whats on screen", "what is on screen",
-            "what am i looking at", "explain what i'm looking at", "explain what im looking at",
-            "summarize this page", "summarize this window", "summarize this article",
-            "summarize what's on", "summarize whats on",
-            "what error is this", "what is this error", "fix this error on screen",
-            "read this window", "read text from my screen", "extract text from my screen",
-            "copy text from my screen", "ocr my screen", "describe my screen"
+            "what's on my screen", "whats on my screen", "what is on my screen",
+            "what's on the screen", "whats on the screen", "what is on the screen",
+            "what am i looking at", "what i'm looking at", "what im looking at",
+            "what error is this", "what is this error", "what is the error", "what's the error",
+            "fix this error", "fix the error", "debug this error",
+            "extract text from", "copy text from my screen", "copy text from the screen",
+            "ocr my screen", "ocr the screen", "describe my screen", "describe the screen"
         ]
-        return phrases.contains(where: { lower.contains($0) })
+        if directPhrases.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        // Flexible verb + (the/this/my/current/active) + screen/window/article/page/tab/document/code/etc.
+        let visionRegex = #"(?i)\b(?:summarize|summarise|explain|describe|read|analyze|analyse|check|inspect|review|translate|tldr|tl;dr|what(?:'s| is)\s+(?:in|on)|tell me about|walk me through)\s+(?:the\s+|this\s+|my\s+|current\s+|active\s+|open\s+|front\s+)*(?:window|article|page|webpage|web page|screen|display|tab|browser|document|doc|pdf|email|mail|post|blog|code|terminal|console|error|warning|chart|graph|diagram|slide|image|picture|photo)\b"#
+        if lower.range(of: visionRegex, options: .regularExpression) != nil {
+            // Make sure we don't hijack "read my notes" or "check my calendar"
+            if lower.contains("my notes") || lower.contains("calendar") || lower.contains("reminders") {
+                return false
+            }
+            return true
+        }
+
+        // Also catch trailing forms: "what is this article about", "give me a summary of the article/page/window"
+        let trailingRegex = #"(?i)\b(?:summary\s+of|about)\s+(?:the\s+|this\s+|my\s+|current\s+)?(?:window|article|page|webpage|screen|tab|document|pdf|email|post)\b|\b(?:this|the)\s+(?:article|page|window|screen|webpage|document|email)\s+about\b"#
+        if lower.range(of: trailingRegex, options: .regularExpression) != nil {
+            return true
+        }
+
+        return false
     }
 
     static func wantsScreenOCRCopyOnly(_ prompt: String) -> Bool {
@@ -244,8 +311,8 @@ enum SiaIntentParsers {
             }
         }
 
-        // 3. Read Calendar ("what's on my calendar today?", "my schedule tomorrow", "next meeting")
-        if (lower.contains("calendar") || lower.contains("schedule") || lower.contains("meetings") || lower.contains("next meeting") || lower.contains("next event")) &&
+        // 3. Read Calendar ("what's on my calendar today?", "my schedule tomorrow", "next meeting", "do I have any meetings?")
+        if (lower.contains("calendar") || lower.contains("schedule") || lower.contains("agenda") || lower.contains("meetings") || lower.contains("next meeting") || lower.contains("next event")) &&
             !lower.hasPrefix("schedule ") && !lower.hasPrefix("add ") && !lower.hasPrefix("create ") && !lower.hasPrefix("book ") && !lower.hasPrefix("open ") {
             if lower.contains("next meeting") || lower.contains("next event") || lower.contains("upcoming meeting") {
                 return .readCalendar(.nextEvent)
@@ -288,22 +355,23 @@ enum SiaIntentParsers {
             }
         }
 
-        // "Remind me tomorrow at 9 AM to ..." (absolute clock/day time -> Apple Reminders; relative "in 10 minutes" stays countdown timer!)
-        if lower.hasPrefix("remind me ") && !lower.hasPrefix("remind me in ") {
-            if let dueDate = detectNaturalDate(in: stripped, referenceDate: referenceDate) {
-                let body = stripped.replacingOccurrences(of: #"(?i)^remind\s+me\s+"#, with: "", options: .regularExpression)
-                var title = body
-                if let toRange = body.range(of: #"(?i)\bto\s+(.+)$"#, options: .regularExpression) {
-                    let afterTo = String(body[toRange]).replacingOccurrences(of: #"(?i)^to\s+"#, with: "", options: .regularExpression)
-                    let strippedTitle = stripDateExpressions(from: afterTo)
-                    title = strippedTitle.isEmpty ? afterTo : strippedTitle
-                } else {
-                    title = stripDateExpressions(from: body)
-                }
-                let finalTitle = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-                if !finalTitle.isEmpty {
-                    return .createReminder(title: finalTitle, dueDate: dueDate)
-                }
+        // "Remind me tomorrow at 9 AM to ..." OR "Remind me to buy milk" -> Apple Reminders
+        // (relative "remind me in 10 minutes" stays with Sia's instant countdown timers!)
+        if (lower.hasPrefix("remind me ") || lower.hasPrefix("create a reminder ") || lower.hasPrefix("set a reminder ")) && !lower.contains("remind me in ") {
+            let dueDate = detectNaturalDate(in: stripped, referenceDate: referenceDate)
+            let body = stripped
+                .replacingOccurrences(of: #"(?i)^(?:remind\s+me|create\s+a\s+reminder|set\s+a\s+reminder)\s+"#, with: "", options: .regularExpression)
+            var title = body
+            if let toRange = body.range(of: #"(?i)\bto\s+(.+)$"#, options: .regularExpression) {
+                let afterTo = String(body[toRange]).replacingOccurrences(of: #"(?i)^to\s+"#, with: "", options: .regularExpression)
+                let strippedTitle = stripDateExpressions(from: afterTo)
+                title = strippedTitle.isEmpty ? afterTo : strippedTitle
+            } else {
+                title = stripDateExpressions(from: body)
+            }
+            let finalTitle = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            if !finalTitle.isEmpty {
+                return .createReminder(title: finalTitle, dueDate: dueDate)
             }
         }
 

@@ -44,7 +44,7 @@ final class ScreenVisionService: @unchecked Sendable {
             capturedImage = captureWithScreencaptureFallback()
         }
 
-        guard let cgImage = capturedImage else {
+        guard var cgImage = capturedImage else {
             // Do NOT fire a duplicate CGRequestScreenCaptureAccess() popup (ScreenCaptureKit already
             // handles TCC prompting when needed). Simply report denial cleanly.
             return ScreenVisionContext(
@@ -56,9 +56,18 @@ final class ScreenVisionService: @unchecked Sendable {
             )
         }
 
-        async let ocrTask = runAppleVisionOCR(on: cgImage)
+        var ocrText = await runAppleVisionOCR(on: cgImage)
+        // If single-window capture hit a tiny/empty overlay window (< 24 chars OCR), retry full display once!
+        if !fullScreen && ocrText.count < 24,
+           let fullResult = await captureWithScreenCaptureKit(targetPID: nil, fullScreen: true) {
+            let fullOCR = await runAppleVisionOCR(on: fullResult.image)
+            if fullOCR.count > ocrText.count {
+                cgImage = fullResult.image
+                ocrText = fullOCR
+            }
+        }
+
         let jpegB64 = encodeDownscaledJPEG(cgImage: cgImage, maxDimension: 1280, quality: 0.72)
-        let ocrText = await ocrTask
 
         return ScreenVisionContext(
             appName: appName,
@@ -86,18 +95,34 @@ final class ScreenVisionService: @unchecked Sendable {
 
             if !fullScreen,
                let pid = targetPID,
-               pid != siaPID,
-               let window = content.windows.first(where: {
-                   $0.owningApplication?.processID == pid &&
-                   $0.isOnScreen &&
-                   $0.frame.width >= 160 &&
-                   $0.frame.height >= 120 &&
-                   $0.windowLayer == 0
-               }) {
-                filter = SCContentFilter(desktopIndependentWindow: window)
-                capturedTitle = window.title ?? ""
-                targetWidth = max(400, Int(window.frame.width))
-                targetHeight = max(300, Int(window.frame.height))
+               pid != siaPID {
+                // Pick the LARGEST visible main window of the target app (avoids tiny browser popovers/helpers!)
+                let candidates = content.windows.filter {
+                    $0.owningApplication?.processID == pid &&
+                    $0.isOnScreen &&
+                    $0.frame.width >= 200 &&
+                    $0.frame.height >= 150 &&
+                    $0.windowLayer == 0
+                }.sorted { lhs, rhs in
+                    let lhsHasTitle = !(lhs.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let rhsHasTitle = !(rhs.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if lhsHasTitle != rhsHasTitle { return lhsHasTitle }
+                    return (lhs.frame.width * lhs.frame.height) > (rhs.frame.width * rhs.frame.height)
+                }
+
+                if let window = candidates.first {
+                    filter = SCContentFilter(desktopIndependentWindow: window)
+                    capturedTitle = window.title ?? ""
+                    targetWidth = max(400, Int(window.frame.width))
+                    targetHeight = max(300, Int(window.frame.height))
+                } else if let display = content.displays.first {
+                    let siaWindows = content.windows.filter { $0.owningApplication?.processID == siaPID }
+                    filter = SCContentFilter(display: display, excludingWindows: siaWindows)
+                    targetWidth = display.width
+                    targetHeight = display.height
+                } else {
+                    return nil
+                }
             } else if let display = content.displays.first {
                 let siaWindows = content.windows.filter { $0.owningApplication?.processID == siaPID }
                 filter = SCContentFilter(display: display, excludingWindows: siaWindows)

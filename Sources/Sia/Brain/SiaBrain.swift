@@ -1419,6 +1419,17 @@ final class SiaBrain: ObservableObject {
             capturedText = String(selectedCtx.text.prefix(4000))
             sourceLabel = "Selected · \(selectedCtx.sourceAppName)"
             fromSelection = true
+        } else if !userPrompt.lowercased().contains("selected") && !userPrompt.lowercased().contains("highlighted") &&
+            (userPrompt.lowercased().contains("summarize") || userPrompt.lowercased().contains("explain") || userPrompt.lowercased().contains("translate")) {
+            // If user said "summarize this" / "explain this" without highlighting text, automatically
+            // fall back to reading their active window via Screen Vision!
+            return await handleScreenVisionQuery(
+                userPrompt: userPrompt,
+                targetApp: targetApp,
+                onStatusUpdate: onStatusUpdate,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            )
         } else if let clip = inspector.getClipboardText() {
             capturedText = String(clip.prefix(4000))
             sourceLabel = "Clipboard Fallback"
