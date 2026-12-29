@@ -287,6 +287,14 @@ final class SiaBrain: ObservableObject {
         }
 
         // STEP 3: Explicit Web Search Request ("search on web ...", "google ...", "look up ...")
+        let strippedLower = stripConversationalLeadIn(userPrompt).lowercased()
+        if ["search on web", "search on the web", "search the web", "web search", "search online"].contains(strippedLower) {
+            return BrainResponse(
+                reply: "Sure, what would you like me to search for on the web?",
+                toolsUsed: ["web_search"],
+                actionBadges: ["Web Search"]
+            )
+        }
         if let explicitSearch = extractExplicitWebSearch(from: userPrompt) {
             return await handleLiveWebSearch(
                 originalPrompt: userPrompt,
@@ -1479,8 +1487,8 @@ final class SiaBrain: ObservableObject {
         return nil
     }
 
-    /// Automatically grounds real-time, current-event, weather, price, sports, or live factual questions
-    /// with live web search so local Ollama models never hallucinate false or outdated answers!
+    /// Automatically grounds real-time, current-event, weather, price, sports, and factual questions
+    /// with live web search so small local models (like qwen2.5:1.5b) never hallucinate false answers!
     private func shouldAutoSearchWeb(for prompt: String) -> Bool {
         let lower = stripConversationalLeadIn(prompt).lowercased()
         let liveTriggers = [
@@ -1493,7 +1501,28 @@ final class SiaBrain: ObservableObject {
             "what happened", "recent ", "latest ", "newest ", "release date", "when does", "when did",
             "2025", "2026", "2027", "right now in", "what time is it in", "check online", "from the web"
         ]
-        return liveTriggers.contains(where: { lower.contains($0) })
+        if liveTriggers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        // Small local models (<= 3B parameters, e.g. qwen2.5:1.5b) frequently hallucinate specific world facts.
+        // Ground factual entity/knowledge queries via live DuckDuckGo + Wikipedia automatically!
+        let isSmallModel = !supportsReliableToolCalling(modelName: activeModelName)
+        if isSmallModel {
+            let factualTriggers = [
+                "who is ", "who was ", "who invented ", "who founded ", "who owns ", "who made ", "who created ",
+                "where is ", "when was ", "how tall ", "how far ", "how old is ", "how big is ",
+                "population of ", "capital of ", "founder of ", "ceo of ", "owner of ", "president of ",
+                "prime minister of ", "net worth of ", "tell me about "
+            ]
+            if factualTriggers.contains(where: { lower.hasPrefix($0) || lower.contains($0) }) {
+                // Don't web-search personal/Mac questions ("who is my ...", "where is my ...")
+                if !lower.contains(" my ") && !lower.contains("your ") && !lower.contains("you ") && !lower.contains("sia") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func looksLikeNewsQuery(_ prompt: String) -> Bool {

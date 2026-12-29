@@ -87,13 +87,14 @@ final class AudioVoiceEngine: ObservableObject {
     private var standbyTranscriptWordCount: Int = 0
     private var standbySawNonWakeText: Bool = false
     private var lastStandbyRMS: Float = 0.0
-    private var voiceProcessingActive: Bool = false
 
     private let settings = SiaSettings.shared
 
     private static let continuationTailWords: Set<String> = [
         "and", "or", "to", "in", "on", "for", "with", "at", "from", "of",
-        "called", "named", "saying", "about", "the", "a", "an", "my", "is", "are"
+        "called", "named", "saying", "about", "the", "a", "an", "my", "is", "are",
+        "web", "internet", "online", "google", "search", "youtube", "that",
+        "what", "who", "how", "why", "where", "when"
     ]
 
     private static let fastCommandPrefixes: [String] = [
@@ -266,29 +267,6 @@ final class AudioVoiceEngine: ObservableObject {
         stopAudioEngineCompletely()
         audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
-
-        // Enable Apple's hardware Acoustic Echo Cancellation (VoiceProcessingIO) ONLY when using
-        // built-in MacBook mic + speakers (never on Bluetooth headphones, to preserve A2DP stereo!).
-        // This cancels YouTube/video speaker audio out of the mic so "Sia" / "Hey Sia" triggers reliably!
-        voiceProcessingActive = false
-        if CoreAudioVolume.isUsingBuiltInSpeakersAndMic() {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                if #available(macOS 14.0, *) {
-                    // Disable automatic VoiceProcessingIO ducking in standby so YouTube stays full volume
-                    // until Sia is actually summoned (AudioDuckingManager controls ducking cleanly).
-                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
-                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: false,
-                            duckingLevel: .min
-                        )
-                }
-                voiceProcessingActive = true
-            } catch {
-                voiceProcessingActive = false
-            }
-        }
-
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -296,10 +274,14 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         let bridge = tapBridge
-        // Small 512-frame tap (~10.6ms at 48kHz) minimizes audio capture delay
-        inputNode.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { [weak self] buffer, _ in
-            bridge.appendIfActive(buffer)
-            let (rms, bands) = Self.computeAudioMetrics(from: buffer)
+        // NOTE: Do NOT call inputNode.setVoiceProcessingEnabled(true) on an input-only AVAudioEngine on macOS!
+        // On MacBook Pro's 3-mic array, VPIO without an attached output chain throws CoreAudio I/O fault 560541551
+        // 90x/sec and expands the bus to 9 channels. Instead, capture raw 44.1/48kHz hardware audio with 1024-frame
+        // buffers and downmix cleanly to 1-channel mono Float32 PCM for SFSpeechAudioBufferRecognitionRequest.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+            let monoBuffer = Self.makeMonoBuffer(from: buffer)
+            bridge.appendIfActive(monoBuffer)
+            let (rms, bands) = Self.computeAudioMetrics(from: monoBuffer)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch self.mode {
@@ -310,7 +292,7 @@ final class AudioVoiceEngine: ObservableObject {
                     }
                 case .wakeWordStandby:
                     self.lastStandbyRMS = rms
-                    if rms > 0.055 {
+                    if rms > 0.04 {
                         self.lastStandbyVoiceActivity = Date()
                     }
                 case .stopped:
@@ -322,6 +304,8 @@ final class AudioVoiceEngine: ObservableObject {
 
         audioEngine.prepare()
         try audioEngine.start()
+        NSLog("[Sia Audio] Engine started cleanly: %dch -> 1ch mono @ %.0f Hz (locale: %@)",
+              inputFormat.channelCount, inputFormat.sampleRate, activeLocaleIdentifier)
     }
 
     private func stopAudioEngineCompletely() {
@@ -376,11 +360,9 @@ final class AudioVoiceEngine: ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // Use `.unspecified` in standby instead of `.confirmation`!
-        // `.confirmation` is tuned for a single isolated word and stalls/freezes when continuous
-        // background speech (like a YouTube video) plays, whereas `.unspecified` + contextualStrings
-        // keeps transcribing reliably even over playing videos!
-        request.taskHint = forStandby ? .unspecified : .search
+        // `.search` is Apple's voice-assistant decoder mode: responds immediately to short names like
+        // "Sia" / "Hey Sia" AND continues transcribing reliably even over playing videos or speech!
+        request.taskHint = .search
         if recognizer.supportsOnDeviceRecognition && !forceCloudFallback {
             request.requiresOnDeviceRecognition = true
         }
@@ -444,39 +426,38 @@ final class AudioVoiceEngine: ObservableObject {
             standbyTranscriptWordCount = 0
             standbyHealthTimer?.invalidate()
             // Voice-activity & media-aware freshness monitor:
-            // Keeps Apple's STT sharp even during continuous YouTube/video playback by recycling bloated
-            // or stalled non-wake buffers instead of letting them choke for 48 seconds!
-            standbyHealthTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { [weak self] _ in
+            // Keeps Apple's STT sharp without creating frequent blind restart windows!
+            standbyHealthTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, case .wakeWordStandby = self.mode else { return }
                     let now = Date()
                     let taskAge = now.timeIntervalSince(self.standbyTaskStartedAt)
                     let quietFor = now.timeIntervalSince(self.lastStandbyVoiceActivity)
-                    let currentlyQuiet = self.lastStandbyRMS < 0.045 && quietFor >= 1.4
+                    let currentlyQuiet = self.lastStandbyRMS < 0.035 && quietFor >= 2.0
                     let transcriptStaleFor = now.timeIntervalSince(self.lastStandbyTranscriptChangeAt)
 
-                    // 1. Flush non-wake room chatter promptly once room goes quiet
+                    // 1. Flush non-wake room chatter once room has been quiet for 2s
                     if self.standbySawNonWakeText && currentlyQuiet {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 2. During continuous video/YouTube playback, recycle before the buffer bloats & lags!
-                    if self.standbyTranscriptWordCount >= 22 && taskAge >= 5.0 {
+                    // 2. During continuous video/YouTube playback, recycle before the buffer bloats & lags
+                    if self.standbyTranscriptWordCount >= 28 && taskAge >= 8.0 {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 3. If audio is active (video playing) but STT stopped updating partials for 7s, refresh immediately!
-                    if self.standbySawNonWakeText && transcriptStaleFor >= 7.0 && taskAge >= 8.0 {
+                    // 3. If background audio is active but STT stopped updating partials for 9s, refresh
+                    if self.standbySawNonWakeText && transcriptStaleFor >= 9.0 && taskAge >= 10.0 {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 4. Keep silent standby task permanently warm (< 16s old) without ever interrupting speech
-                    if taskAge >= 16.0 && currentlyQuiet {
+                    // 4. Keep silent standby task warm (< 36s old) without cutting off active speech
+                    if taskAge >= 36.0 && currentlyQuiet {
                         self.startWakeWordStandby()
                         return
                     }
-                    // 5. Hard ceiling before Apple's 60s task timeout (shorter when background audio is active)
-                    if taskAge >= (self.standbySawNonWakeText ? 22.0 : 45.0) {
+                    // 5. Hard ceiling before Apple's 60s task timeout
+                    if taskAge >= 48.0 {
                         self.startWakeWordStandby()
                     }
                 }
@@ -600,23 +581,14 @@ final class AudioVoiceEngine: ObservableObject {
         standbyTranscriptWordCount = 0
 
         let cleanRemainder = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        NSLog("[Sia Audio] Wake word detected! raw='%@' remainder='%@'", rawMatchedText, cleanRemainder)
 
-        // If user just called "Sia" / "Hey Sia" with no trailing command yet, start a BRAND-NEW
-        // clean active recognition session after notifying coordinator (so volume ducks first and
-        // any prior YouTube/background speech in the standby buffer is completely flushed!).
+        // If user just called "Sia" / "Hey Sia" with no trailing command yet:
+        // notify coordinator FIRST (ducks volume & shows HUD immediately), then IMMEDIATELY open
+        // a brand-new active recognition session with ZERO ms gap so no spoken words are dropped!
         if cleanRemainder.isEmpty {
-            teardownRecognitionOnly()
-            mode = .activeListening(pushToTalk: false)
-            isOneShotFromWake = false
-            liveTranscript = ""
-            currentActiveUtterance = ""
-            hasDetectedSpeech = false
             onWakeWordDetected?(nil)
-            // Start fresh active STT right after volume duck ramp (~130ms) & wake chime finish
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                guard let self, case .activeListening(let ptt) = self.mode, !ptt else { return }
-                self.startActiveListening(pushToTalk: false)
-            }
+            startActiveListening(pushToTalk: false)
             return
         }
 
@@ -704,11 +676,11 @@ final class AudioVoiceEngine: ObservableObject {
 
         let delay: TimeInterval
         if Self.continuationTailWords.contains(lastWord) {
-            delay = 1.18
+            delay = 1.35
         } else if words.count <= 4 && Self.fastCommandPrefixes.contains(where: { lower.hasPrefix($0) }) {
-            delay = 0.65
+            delay = 0.72
         } else {
-            delay = 0.88
+            delay = 1.05
         }
 
         silenceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
@@ -742,7 +714,37 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
-    // MARK: - Real-Time Audio Level & Symmetrical 5-Band Equalizer
+    // MARK: - Clean Multi-Channel -> Mono Downmix & Real-Time Audio Level
+
+    /// Downmixes multi-channel microphones (e.g. MacBook Pro's 3-mic array) into a clean 1-channel
+    /// mono Float32 PCM buffer for maximum SFSpeechRecognizer accuracy and zero converter artifacts.
+    private static func makeMonoBuffer(from buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        let chCount = Int(buffer.format.channelCount)
+        guard chCount > 1,
+              let src = buffer.floatChannelData,
+              let monoFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: buffer.format.sampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength) else {
+            return buffer
+        }
+        mono.frameLength = buffer.frameLength
+        let frames = Int(buffer.frameLength)
+        if let dst = mono.floatChannelData?[0] {
+            let scale: Float = 1.0 / Float(chCount)
+            for i in 0..<frames {
+                var sum: Float = 0
+                for c in 0..<chCount {
+                    sum += src[c][i]
+                }
+                dst[i] = sum * scale
+            }
+        }
+        return mono
+    }
 
     private static func computeAudioMetrics(from buffer: AVAudioPCMBuffer) -> (Float, [Float]) {
         guard let channelData = buffer.floatChannelData?[0] else {

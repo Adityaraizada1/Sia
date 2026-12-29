@@ -337,7 +337,7 @@ final class WebSearchService: @unchecked Sendable {
     }
 
     private func parseDuckDuckGoHTML(_ html: String) -> [WebSearchResult] {
-        // Split cleanly by result blocks
+        // Parse per-result block so title, URL, and snippet NEVER become misaligned even if ads or empty snippets exist!
         let linkPattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
         let snippetPattern = #"class="result__snippet"[^>]*>([\s\S]*?)</(?:a|div|span)>"#
 
@@ -346,28 +346,30 @@ final class WebSearchService: @unchecked Sendable {
             return []
         }
 
-        let nsRange = NSRange(html.startIndex..., in: html)
-        let linkMatches = linkRegex.matches(in: html, range: nsRange)
-        let snippetMatches = snippetRegex.matches(in: html, range: nsRange)
-
+        let blocks = html.components(separatedBy: "class=\"result results_links")
         var results: [WebSearchResult] = []
-        for (idx, match) in linkMatches.prefix(7).enumerated() {
-            guard let hrefRange = Range(match.range(at: 1), in: html),
-                  let titleRange = Range(match.range(at: 2), in: html) else { continue }
 
-            let rawHref = decodeHTMLEntities(String(html[hrefRange]))
+        for block in blocks.dropFirst() {
+            let blockRange = NSRange(block.startIndex..., in: block)
+            guard let linkMatch = linkRegex.firstMatch(in: block, range: blockRange),
+                  let hrefRange = Range(linkMatch.range(at: 1), in: block),
+                  let titleRange = Range(linkMatch.range(at: 2), in: block) else {
+                continue
+            }
+
+            let rawHref = decodeHTMLEntities(String(block[hrefRange]))
             let resolvedURL = unwrapDuckDuckGoURL(rawHref)
             guard resolvedURL.hasPrefix("http://") || resolvedURL.hasPrefix("https://") else { continue }
-            // Skip DuckDuckGo ad redirects
-            if resolvedURL.contains("duckduckgo.com/y.js") { continue }
+            if resolvedURL.contains("duckduckgo.com/y.js") || resolvedURL.contains("duckduckgo.com/l/?") { continue }
 
-            let title = stripHTMLTags(decodeHTMLEntities(String(html[titleRange])))
+            let title = stripHTMLTags(decodeHTMLEntities(String(block[titleRange])))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { continue }
 
             var snippet = ""
-            if idx < snippetMatches.count, let sRange = Range(snippetMatches[idx].range(at: 1), in: html) {
-                snippet = stripHTMLTags(decodeHTMLEntities(String(html[sRange])))
+            if let sMatch = snippetRegex.firstMatch(in: block, range: blockRange),
+               let sRange = Range(sMatch.range(at: 1), in: block) {
+                snippet = stripHTMLTags(decodeHTMLEntities(String(block[sRange])))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
@@ -375,9 +377,10 @@ final class WebSearchService: @unchecked Sendable {
                 title: title,
                 url: resolvedURL,
                 displayDomain: extractDomain(from: resolvedURL),
-                snippet: trimToSpokenLength(snippet, maxChars: 210),
+                snippet: trimToSpokenLength(snippet, maxChars: 220),
                 source: "Web"
             ))
+            if results.count >= 7 { break }
         }
         return results
     }

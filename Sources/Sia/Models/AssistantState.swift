@@ -317,10 +317,11 @@ final class SiaSettings: ObservableObject {
             // phonetic renderings like "hey see", "hey sea", "hey shia", "hey sira", "hey diya", etc.
             let prefixedNameForms = [
                 "sia", "siya", "siah", "sya", "seia", "siyah",
-                "see ya", "see a", "seeya", "sea ya", "see", "sea",
+                "see ya", "see a", "seeya", "sea ya", "see", "sea", "say",
                 "shia", "shiya", "shea", "sheer", "she",
-                "sira", "syra", "sierra", "sienna", "cya", "cia", "c a", "c",
-                "thea", "tia", "zia", "ria", "riya", "dia", "diya", "lia", "mia", "nia"
+                "sira", "syra", "sierra", "sienna", "sita", "seema", "sim", "sir",
+                "cya", "cia", "c a", "c",
+                "thea", "tia", "zia", "ria", "riya", "dia", "diya", "jiya", "piya", "lia", "mia", "nia"
             ]
             for p in prefixes {
                 for n in prefixedNameForms {
