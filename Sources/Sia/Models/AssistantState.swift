@@ -190,6 +190,8 @@ struct ConversationEntry: Identifiable, Equatable {
     let webSearchURL: String?
     let usedOfflineFallback: Bool
     let isStreaming: Bool
+    let isCompactConfirmation: Bool
+    let quickDismissDelay: Double?
 
     init(
         id: UUID = UUID(),
@@ -202,7 +204,9 @@ struct ConversationEntry: Identifiable, Equatable {
         webResults: [WebSearchResult] = [],
         webSearchURL: String? = nil,
         usedOfflineFallback: Bool = false,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        isCompactConfirmation: Bool = false,
+        quickDismissDelay: Double? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -215,6 +219,8 @@ struct ConversationEntry: Identifiable, Equatable {
         self.webSearchURL = webSearchURL
         self.usedOfflineFallback = usedOfflineFallback
         self.isStreaming = isStreaming
+        self.isCompactConfirmation = isCompactConfirmation
+        self.quickDismissDelay = quickDismissDelay
     }
 }
 

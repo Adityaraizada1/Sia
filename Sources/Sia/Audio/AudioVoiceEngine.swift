@@ -60,6 +60,8 @@ final class AudioVoiceEngine: ObservableObject {
     var onActiveListeningCancelled: (() -> Void)?
 
     private var audioEngine = AVAudioEngine()
+    private var silentOutputSource: AVAudioSourceNode?
+    private var voiceProcessingActive = false
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -267,6 +269,53 @@ final class AudioVoiceEngine: ObservableObject {
         stopAudioEngineCompletely()
         audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
+
+        // Enable Apple's factory-calibrated 3-mic beamforming + 6-speaker system-wide Hardware Acoustic
+        // Echo Cancellation (VoiceProcessingIO) when using built-in MacBook speakers & mic!
+        // CRITICAL: Attach a silent AVAudioSourceNode -> mainMixerNode (vol 0) -> outputNode so VPIO's
+        // downlink clock stays valid (zero Error 560541551 faults!) and actively subtracts YouTube/video
+        // speaker audio from the microphone before SFSpeechRecognizer ever sees it.
+        // Skip on Bluetooth headphones so A2DP stereo quality is never downgraded to mono HFP.
+        voiceProcessingActive = false
+        if CoreAudioVolume.isUsingBuiltInSpeakersAndMic() {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                if #available(macOS 14.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                }
+
+                let mainMixer = audioEngine.mainMixerNode
+                let outputNode = audioEngine.outputNode
+                let outFormat = outputNode.inputFormat(forBus: 0)
+                if outFormat.sampleRate > 0, outFormat.channelCount > 0 {
+                    let silent = AVAudioSourceNode(format: outFormat) { _, _, _, audioBufferList -> OSStatus in
+                        let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                        for buf in abl {
+                            if let ptr = buf.mData {
+                                memset(ptr, 0, Int(buf.mDataByteSize))
+                            }
+                        }
+                        return noErr
+                    }
+                    audioEngine.attach(silent)
+                    audioEngine.connect(silent, to: mainMixer, format: outFormat)
+                    audioEngine.connect(mainMixer, to: outputNode, format: outFormat)
+                    mainMixer.outputVolume = 0.0
+                    silentOutputSource = silent
+                    voiceProcessingActive = true
+                } else {
+                    try? inputNode.setVoiceProcessingEnabled(false)
+                }
+            } catch {
+                try? inputNode.setVoiceProcessingEnabled(false)
+                voiceProcessingActive = false
+            }
+        }
+
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -274,12 +323,12 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         let bridge = tapBridge
-        // NOTE: Do NOT call inputNode.setVoiceProcessingEnabled(true) on an input-only AVAudioEngine on macOS!
-        // On MacBook Pro's 3-mic array, VPIO without an attached output chain throws CoreAudio I/O fault 560541551
-        // 90x/sec and expands the bus to 9 channels. Instead, capture raw 44.1/48kHz hardware audio with 1024-frame
-        // buffers and downmix cleanly to 1-channel mono Float32 PCM for SFSpeechAudioBufferRecognitionRequest.
+        let useSingleChannelExtract = voiceProcessingActive
+        // Install 1024-frame tap and always extract a clean 1-channel mono Float32 PCM buffer for SFSpeechRecognizer.
+        // When VPIO is active, all channels are identical copies of Apple's 1ch echo-cancelled voice output,
+        // so copying channel 0 gives pure echo-cancelled mono audio with zero converter overhead.
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            let monoBuffer = Self.makeMonoBuffer(from: buffer)
+            let monoBuffer = Self.makeMonoBuffer(from: buffer, channelZeroOnly: useSingleChannelExtract)
             bridge.appendIfActive(monoBuffer)
             let (rms, bands) = Self.computeAudioMetrics(from: monoBuffer)
             Task { @MainActor [weak self] in
@@ -304,8 +353,8 @@ final class AudioVoiceEngine: ObservableObject {
 
         audioEngine.prepare()
         try audioEngine.start()
-        NSLog("[Sia Audio] Engine started cleanly: %dch -> 1ch mono @ %.0f Hz (locale: %@)",
-              inputFormat.channelCount, inputFormat.sampleRate, activeLocaleIdentifier)
+        NSLog("[Sia Audio] Engine started cleanly: %dch -> 1ch mono @ %.0f Hz | Hardware AEC: %@ (locale: %@)",
+              inputFormat.channelCount, inputFormat.sampleRate, voiceProcessingActive ? "ON" : "OFF", activeLocaleIdentifier)
     }
 
     private func stopAudioEngineCompletely() {
@@ -317,6 +366,11 @@ final class AudioVoiceEngine: ObservableObject {
         if audioEngine.isRunning {
             audioEngine.stop()
         }
+        if let silent = silentOutputSource {
+            audioEngine.detach(silent)
+            silentOutputSource = nil
+        }
+        voiceProcessingActive = false
         audioEngine.reset()
     }
 
@@ -716,9 +770,10 @@ final class AudioVoiceEngine: ObservableObject {
 
     // MARK: - Clean Multi-Channel -> Mono Downmix & Real-Time Audio Level
 
-    /// Downmixes multi-channel microphones (e.g. MacBook Pro's 3-mic array) into a clean 1-channel
-    /// mono Float32 PCM buffer for maximum SFSpeechRecognizer accuracy and zero converter artifacts.
-    private static func makeMonoBuffer(from buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+    /// Extracts a clean 1-channel mono Float32 PCM buffer for maximum SFSpeechRecognizer accuracy.
+    /// When `channelZeroOnly` is true (VPIO echo-cancelled output where all channels are identical mono copies),
+    /// copies channel 0 directly; otherwise averages multi-channel mic inputs cleanly.
+    private static func makeMonoBuffer(from buffer: AVAudioPCMBuffer, channelZeroOnly: Bool) -> AVAudioPCMBuffer {
         let chCount = Int(buffer.format.channelCount)
         guard chCount > 1,
               let src = buffer.floatChannelData,
@@ -734,13 +789,17 @@ final class AudioVoiceEngine: ObservableObject {
         mono.frameLength = buffer.frameLength
         let frames = Int(buffer.frameLength)
         if let dst = mono.floatChannelData?[0] {
-            let scale: Float = 1.0 / Float(chCount)
-            for i in 0..<frames {
-                var sum: Float = 0
-                for c in 0..<chCount {
-                    sum += src[c][i]
+            if channelZeroOnly {
+                memcpy(dst, src[0], frames * MemoryLayout<Float>.size)
+            } else {
+                let scale: Float = 1.0 / Float(chCount)
+                for i in 0..<frames {
+                    var sum: Float = 0
+                    for c in 0..<chCount {
+                        sum += src[c][i]
+                    }
+                    dst[i] = sum * scale
                 }
-                dst[i] = sum * scale
             }
         }
         return mono

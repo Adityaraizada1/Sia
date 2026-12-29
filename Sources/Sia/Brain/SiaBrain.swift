@@ -10,6 +10,8 @@ struct BrainResponse {
     let webSearchURL: String?
     let usedOfflineFallback: Bool
     let alreadyStreamedSpeech: Bool
+    let isCompactConfirmation: Bool
+    let quickDismissDelay: Double?
 
     init(
         reply: String,
@@ -19,7 +21,9 @@ struct BrainResponse {
         webResults: [WebSearchResult] = [],
         webSearchURL: String? = nil,
         usedOfflineFallback: Bool = false,
-        alreadyStreamedSpeech: Bool = false
+        alreadyStreamedSpeech: Bool = false,
+        isCompactConfirmation: Bool = false,
+        quickDismissDelay: Double? = nil
     ) {
         self.reply = reply
         self.toolsUsed = toolsUsed
@@ -29,6 +33,8 @@ struct BrainResponse {
         self.webSearchURL = webSearchURL
         self.usedOfflineFallback = usedOfflineFallback
         self.alreadyStreamedSpeech = alreadyStreamedSpeech
+        self.isCompactConfirmation = isCompactConfirmation
+        self.quickDismissDelay = quickDismissDelay
     }
 }
 
@@ -921,7 +927,13 @@ final class SiaBrain: ObservableObject {
                     autoPlayYouTube: true,
                     webSearch: nil
                 )
-                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["YouTube · \(targetBrowser)"])
+                return BrainResponse(
+                    reply: res,
+                    toolsUsed: ["open_in_browser"],
+                    actionBadges: ["YouTube · \(targetBrowser)"],
+                    isCompactConfirmation: true,
+                    quickDismissDelay: 1.0
+                )
             } else {
                 onStatusUpdate("Opening YouTube")
                 let res = await inspector.openInBrowser(
@@ -931,7 +943,13 @@ final class SiaBrain: ObservableObject {
                     autoPlayYouTube: false,
                     webSearch: nil
                 )
-                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["YouTube"])
+                return BrainResponse(
+                    reply: res,
+                    toolsUsed: ["open_in_browser"],
+                    actionBadges: ["YouTube"],
+                    isCompactConfirmation: true,
+                    quickDismissDelay: 1.0
+                )
             }
         }
 
@@ -941,7 +959,13 @@ final class SiaBrain: ObservableObject {
             let targetBrowser = browser ?? "Google Chrome"
             onStatusUpdate("Opening \(domainURL)")
             let res = await inspector.openInBrowser(browserName: targetBrowser, url: domainURL)
-            return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(domainURL)"])
+            return BrainResponse(
+                reply: res,
+                toolsUsed: ["open_in_browser"],
+                actionBadges: ["Opened \(domainURL)"],
+                isCompactConfirmation: true,
+                quickDismissDelay: 1.0
+            )
         }
 
         // 14. Open a known website in Chrome/Safari (prefix-guarded so "open source on GitHub" never triggers!)
@@ -951,34 +975,65 @@ final class SiaBrain: ObservableObject {
             if site == "chatgpt" && browser == nil && inspector.findApplicationURL(matching: "ChatGPT") != nil {
                 onStatusUpdate("Opening ChatGPT")
                 let res = await inspector.openApplication(named: "ChatGPT")
-                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened ChatGPT"])
+                return BrainResponse(
+                    reply: res,
+                    toolsUsed: ["open_application"],
+                    actionBadges: ["Opened ChatGPT"],
+                    isCompactConfirmation: res.hasPrefix("Opened "),
+                    quickDismissDelay: res.hasPrefix("Opened ") ? 1.0 : nil
+                )
             }
             if site == "claude" && browser == nil && inspector.findApplicationURL(matching: "Claude") != nil {
                 onStatusUpdate("Opening Claude")
                 let res = await inspector.openApplication(named: "Claude")
-                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened Claude"])
+                return BrainResponse(
+                    reply: res,
+                    toolsUsed: ["open_application"],
+                    actionBadges: ["Opened Claude"],
+                    isCompactConfirmation: res.hasPrefix("Opened "),
+                    quickDismissDelay: res.hasPrefix("Opened ") ? 1.0 : nil
+                )
             }
             let targetBrowser = browser ?? "Google Chrome"
             onStatusUpdate("Opening \(site)")
             let res = await inspector.openInBrowser(browserName: targetBrowser, url: site)
-            return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(site.capitalized)"])
+            return BrainResponse(
+                reply: res,
+                toolsUsed: ["open_in_browser"],
+                actionBadges: ["Opened \(site.capitalized)"],
+                isCompactConfirmation: true,
+                quickDismissDelay: 1.0
+            )
         }
 
-        // 15. Close / quit app
+        // 15. Close / quit app — crisp caption + 1-second auto-dismiss!
         if !isQuestion, let targetApp = extractAppTarget(from: stripped, verbs: ["close", "quit", "exit", "kill"]),
            targetApp.split(separator: " ").count <= 4 {
             onStatusUpdate("Closing \(targetApp)")
             let res = inspector.quitApplication(named: targetApp)
-            return BrainResponse(reply: res, toolsUsed: ["quit_application"], actionBadges: ["Closed \(targetApp)"])
+            let ok = res.hasPrefix("Closed ")
+            return BrainResponse(
+                reply: res,
+                toolsUsed: ["quit_application"],
+                actionBadges: ["Closed \(targetApp)"],
+                isCompactConfirmation: ok,
+                quickDismissDelay: ok ? 1.0 : nil
+            )
         }
 
-        // 16. Open standard Finder folder OR launch/focus ANY installed app
+        // 16. Open standard Finder folder OR launch/focus ANY installed app — crisp caption + 1-second auto-dismiss!
         // Guarded so "show me the weather" or "start explaining AI" NEVER gets misrouted as a fake app!
         if !isQuestion, let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
             let isAmbiguousVerb = lower.hasPrefix("show ") || lower.hasPrefix("start ")
             let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
             if let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
-                return BrainResponse(reply: folderRes, toolsUsed: ["open_folder"], actionBadges: ["Finder · \(cleanedTarget.capitalized)"])
+                return BrainResponse(
+                    reply: folderRes,
+                    toolsUsed: ["open_folder"],
+                    actionBadges: ["Finder · \(cleanedTarget.capitalized)"],
+                    isCompactConfirmation: true,
+                    quickDismissDelay: 1.0
+                )
             }
             let targetWords = cleanedTarget.split(separator: " ").count
             let isValidApp = inspector.canResolveAsAppOrFolder(named: cleanedTarget)
@@ -987,7 +1042,14 @@ final class SiaBrain: ObservableObject {
                 if isValidApp || lower.hasPrefix("launch ") || lower.hasPrefix("switch to ") || (lower.hasPrefix("open ") && targetWords <= 2) {
                     onStatusUpdate("Opening \(target)")
                     let res = await inspector.openApplication(named: target)
-                    return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened \(target)"])
+                    let ok = res.hasPrefix("Opened ")
+                    return BrainResponse(
+                        reply: res,
+                        toolsUsed: ["open_application"],
+                        actionBadges: ["Opened \(target)"],
+                        isCompactConfirmation: ok,
+                        quickDismissDelay: ok ? 1.0 : nil
+                    )
                 }
             }
         }

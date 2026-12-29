@@ -80,7 +80,11 @@ struct AssistantHUDView: View {
     @FocusState private var isQuickTypeFocused: Bool
 
     private var isExpanded: Bool {
-        coordinator.latestEntry != nil && (coordinator.phase == .speaking || !coordinator.showingCompactOnly)
+        guard let entry = coordinator.latestEntry else { return false }
+        if entry.isCompactConfirmation && entry.snapshot == nil && entry.webResults.isEmpty {
+            return false
+        }
+        return coordinator.phase == .speaking || !coordinator.showingCompactOnly
     }
 
     private var orbLevel: Float {
@@ -122,6 +126,9 @@ struct AssistantHUDView: View {
         case .error(let m):
             return "error-\(m)"
         case .speaking:
+            if let entry = coordinator.latestEntry, entry.isCompactConfirmation {
+                return "confirm-\(entry.id.uuidString)"
+            }
             return "speaking"
         case .idle:
             return "idle"
@@ -238,6 +245,24 @@ struct AssistantHUDView: View {
                         .id("error-\(msg)")
                         .transition(.opacity)
 
+                case .speaking:
+                    if let entry = coordinator.latestEntry {
+                        Text(entry.assistantReply)
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.98))
+                            .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 1)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .id("confirm-\(entry.id.uuidString)")
+                            .transition(.opacity)
+                    } else {
+                        Text("Sia")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .fixedSize()
+                            .id("speaking-fallback")
+                    }
+
                 default:
                     Text("Sia")
                         .font(.system(size: 13.5, weight: .semibold, design: .rounded))
@@ -248,7 +273,7 @@ struct AssistantHUDView: View {
             }
             .frame(maxWidth: 310, alignment: .leading)
 
-            // Trailing Indicator: Living Sky-White Voice Wave, Thinking Pulse, or Hover Micro-Controls
+            // Trailing Indicator: Living Sky-White Voice Wave, Thinking Pulse, Checkmark Caption, or Hover Micro-Controls
             Group {
                 if isHoveringHUD {
                     HStack(spacing: 5) {
@@ -278,6 +303,11 @@ struct AssistantHUDView: View {
                     ThinkingPulseBars(accent: phaseAccents.first ?? .cyan)
                         .frame(width: 24, height: 18)
                         .transition(.opacity)
+                } else if case .speaking = coordinator.phase, coordinator.latestEntry?.isCompactConfirmation == true {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.28, green: 0.90, blue: 0.66))
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
             }
             .padding(.leading, 2)

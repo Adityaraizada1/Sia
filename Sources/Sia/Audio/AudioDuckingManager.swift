@@ -147,6 +147,47 @@ enum CoreAudioVolume {
         return (status == noErr && deviceID != kAudioObjectUnknown) ? deviceID : nil
     }
 
+    static func defaultInputDeviceID() -> AudioDeviceID? {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return (status == noErr && deviceID != kAudioObjectUnknown) ? deviceID : nil
+    }
+
+    /// Returns true only when BOTH default input and output are built-in MacBook hardware (not Bluetooth AirPods),
+    /// so enabling hardware 6-speaker Acoustic Echo Cancellation never downgrades Bluetooth A2DP stereo to mono HFP!
+    static func isUsingBuiltInSpeakersAndMic() -> Bool {
+        guard let inID = defaultInputDeviceID(), let outID = defaultOutputDeviceID() else {
+            return false
+        }
+        return transportType(of: inID) == kAudioDeviceTransportTypeBuiltIn &&
+               transportType(of: outID) == kAudioDeviceTransportTypeBuiltIn
+    }
+
+    private static func transportType(of deviceID: AudioDeviceID) -> UInt32 {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport)
+        return status == noErr ? transport : 0
+    }
+
     static func isOutputMuted() -> Bool? {
         guard let deviceID = defaultOutputDeviceID() else { return nil }
         var muted: UInt32 = 0

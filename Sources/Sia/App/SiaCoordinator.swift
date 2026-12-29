@@ -31,6 +31,7 @@ final class SiaCoordinator: ObservableObject {
     private var hudPanel: FloatingHUDPanel?
     private var autoDismissTimer: Timer?
     private var listeningWatchdogTimer: Timer?
+    private var pendingQuickDismissDelay: Double?
     private var isHUDHovered: Bool = false
     private var isHUDInputFocused: Bool = false
     private var currentTask: Task<Void, Never>?
@@ -136,7 +137,7 @@ final class SiaCoordinator: ObservableObject {
             // Restore any ducked video/system volume once Sia finishes speaking!
             AudioDuckingManager.shared.restoreVolume(animated: true)
             if case .speaking = self.phase {
-                self.scheduleAutoDismiss()
+                self.scheduleAutoDismiss(overrideDelay: self.pendingQuickDismissDelay)
                 // Resume wake-word standby promptly once TTS audio finishes
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
                     guard let self, !self.synthesizer.isSpeaking else { return }
@@ -219,6 +220,7 @@ final class SiaCoordinator: ObservableObject {
         SoundFX.shared.playWakeChime()
         isTypingMode = false
         showingCompactOnly = true
+        pendingQuickDismissDelay = nil
         activeUserPrompt = remainder ?? ""
         phase = .listening
         presentHUD(expanded: false)
@@ -290,6 +292,7 @@ final class SiaCoordinator: ObservableObject {
         SoundFX.shared.playWakeChime()
         isTypingMode = false
         showingCompactOnly = true
+        pendingQuickDismissDelay = nil
         activeUserPrompt = ""
         phase = .listening
         presentHUD(expanded: false)
@@ -359,6 +362,7 @@ final class SiaCoordinator: ObservableObject {
         isHUDHovered = false
         isHUDInputFocused = false
         isTypingMode = false
+        pendingQuickDismissDelay = nil
         phase = .idle
         showingCompactOnly = true
 
@@ -414,6 +418,7 @@ final class SiaCoordinator: ObservableObject {
         activeUserPrompt = prompt
         isTypingMode = false
         showingCompactOnly = true
+        pendingQuickDismissDelay = nil
         phase = .thinking(status: "Thinking")
         presentHUD(expanded: false)
 
@@ -482,7 +487,9 @@ final class SiaCoordinator: ObservableObject {
                 webResults: result.webResults,
                 webSearchURL: result.webSearchURL,
                 usedOfflineFallback: result.usedOfflineFallback,
-                isStreaming: false
+                isStreaming: false,
+                isCompactConfirmation: result.isCompactConfirmation,
+                quickDismissDelay: result.quickDismissDelay
             )
             self.latestEntry = finalEntry
             self.history.insert(finalEntry, at: 0)
@@ -491,9 +498,11 @@ final class SiaCoordinator: ObservableObject {
             }
 
             let hasRich = result.snapshot != nil || !result.webResults.isEmpty
-            self.showingCompactOnly = false
+            let useCompactCaption = result.isCompactConfirmation && !hasRich
+            self.pendingQuickDismissDelay = result.quickDismissDelay
+            self.showingCompactOnly = useCompactCaption
             self.phase = .speaking
-            self.presentHUD(expanded: true, hasRichContent: hasRich)
+            self.presentHUD(expanded: !useCompactCaption, hasRichContent: hasRich)
 
             if startedStreamingSpeech && result.alreadyStreamedSpeech {
                 self.synthesizer.finishStreamingSpeech()
@@ -503,7 +512,8 @@ final class SiaCoordinator: ObservableObject {
                 self.synthesizer.speak(result.reply)
             } else {
                 AudioDuckingManager.shared.restoreVolume(animated: true)
-                self.scheduleAutoDismiss(overrideDelay: hasRich ? max(8.5, self.settings.autoDismissSeconds) : nil)
+                let delay = result.quickDismissDelay ?? (hasRich ? max(8.5, self.settings.autoDismissSeconds) : nil)
+                self.scheduleAutoDismiss(overrideDelay: delay)
                 if self.settings.wakeWordEnabled {
                     self.voiceEngine.startWakeWordStandby()
                 } else {

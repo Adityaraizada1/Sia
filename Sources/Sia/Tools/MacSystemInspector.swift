@@ -776,7 +776,7 @@ final class MacSystemInspector {
                 DispatchQueue.main.async {
                     NSWorkspace.shared.open(entry.url)
                 }
-                return "Opened your \(entry.label) folder in Finder."
+                return "Opened \(entry.label)."
             }
         }
         return nil
