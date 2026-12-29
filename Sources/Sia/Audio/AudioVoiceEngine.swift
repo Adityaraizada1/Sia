@@ -30,11 +30,14 @@ private final class AudioTapBridge: @unchecked Sendable {
     }
 }
 
-/// Zero-delay MacBook microphone & on-device Speech Recognition engine.
-/// - Instant wake detection on calling "Sia" or "Hey Sia" (scans top transcription hypotheses with word-boundary safety)
-/// - Keeps AVAudioEngine warm when wake-word standby is enabled (0ms restart latency!)
-/// - Releases mic hardware completely when wake-word is disabled
-/// - Adaptive smart silence endpointing (0.65s–1.15s instead of fixed lag)
+/// First-try, zero-delay MacBook microphone & Speech Recognition engine.
+/// Root-cause optimizations for instant wake detection:
+/// 1. Matches your Mac's native English accent locale (e.g. en_IN, en_GB, en_US) with automatic fallback.
+/// 2. Uses Apple's `.confirmation` taskHint in standby for single-word / short wake-name responsiveness.
+/// 3. Inspects ALL transcription hypotheses AND `SFTranscriptionSegment.alternativeSubstrings` + fuzzy phonetics.
+/// 4. Voice-activity-aware smart task recycling (refreshes silent/stale tasks cleanly every ~15s when quiet,
+///    preventing Apple's on-device STT hibernation without ever cutting off active speech).
+/// 5. Keeps AVAudioEngine warm in standby (0ms hardware wake delay) and fully releases mic when wake is disabled.
 @MainActor
 final class AudioVoiceEngine: ObservableObject {
     enum EngineMode: Equatable {
@@ -49,6 +52,8 @@ final class AudioVoiceEngine: ObservableObject {
     @Published private(set) var liveTranscript: String = ""
     @Published private(set) var hasDetectedSpeech: Bool = false
     @Published private(set) var micStatusMessage: String = "Mic off"
+    @Published private(set) var activeLocaleIdentifier: String = "en-US"
+    @Published private(set) var lastHeardStandbySnippet: String = ""
 
     var onWakeWordDetected: ((String?) -> Void)?
     var onActiveTranscriptFinished: ((String) -> Void)?
@@ -63,7 +68,7 @@ final class AudioVoiceEngine: ObservableObject {
 
     private var silenceTimer: Timer?
     private var noSpeechTimeoutTimer: Timer?
-    private var standbyRecycleTimer: Timer?
+    private var standbyHealthTimer: Timer?
     private var configChangeObserver: NSObjectProtocol?
 
     private var currentActiveUtterance = ""
@@ -74,6 +79,12 @@ final class AudioVoiceEngine: ObservableObject {
     private var forceCloudFallback = false
     private var consecutiveStandbyErrors = 0
     private var sessionToken = UUID()
+
+    // Voice-activity tracking to keep standby STT permanently fresh (zero hibernation lag)
+    private var standbyTaskStartedAt: Date = Date()
+    private var lastStandbyVoiceActivity: Date = .distantPast
+    private var standbySawNonWakeText: Bool = false
+    private var lastStandbyRMS: Float = 0.0
 
     private let settings = SiaSettings.shared
 
@@ -91,7 +102,8 @@ final class AudioVoiceEngine: ObservableObject {
     ]
 
     init() {
-        speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
+        speechRecognizer = Self.selectBestEnglishRecognizer()
+        activeLocaleIdentifier = speechRecognizer?.locale.identifier ?? "en-US"
 
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -110,6 +122,33 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
+    /// Selects the user's native English locale (e.g. en_IN, en_GB, en_US) when available so
+    /// names like "Sia" are recognized accurately on the very first try!
+    private static func selectBestEnglishRecognizer() -> SFSpeechRecognizer? {
+        let current = Locale.autoupdatingCurrent
+        var candidates: [Locale] = []
+        if current.language.languageCode?.identifier.lowercased() == "en" {
+            candidates.append(current)
+        }
+        candidates.append(Locale(identifier: "en-US"))
+        candidates.append(Locale(identifier: "en-GB"))
+        candidates.append(Locale(identifier: "en-IN"))
+
+        // Prefer first candidate that is available AND supports on-device recognition
+        for loc in candidates {
+            if let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable, rec.supportsOnDeviceRecognition {
+                return rec
+            }
+        }
+        // Fallback to any available English recognizer
+        for loc in candidates {
+            if let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable {
+                return rec
+            }
+        }
+        return SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
+    }
+
     // MARK: - Public Controls
 
     func startWakeWordStandby() {
@@ -124,6 +163,12 @@ final class AudioVoiceEngine: ObservableObject {
             return
         }
 
+        // Refresh recognizer if it became available after startup
+        if speechRecognizer == nil || speechRecognizer?.isAvailable == false {
+            speechRecognizer = Self.selectBestEnglishRecognizer()
+            activeLocaleIdentifier = speechRecognizer?.locale.identifier ?? "en-US"
+        }
+
         teardownRecognitionOnly()
         mode = .wakeWordStandby
         liveTranscript = ""
@@ -131,6 +176,8 @@ final class AudioVoiceEngine: ObservableObject {
         isOneShotFromWake = false
         wakeMatchedPrefixNormalized = ""
         wakeMatchedCharCount = 0
+        standbyTaskStartedAt = Date()
+        standbySawNonWakeText = false
         micStatusMessage = settings.instantNameWake
             ? "Listening for “Sia” or “\(settings.wakePhrase)”"
             : "Listening for “\(settings.wakePhrase)”"
@@ -144,6 +191,11 @@ final class AudioVoiceEngine: ObservableObject {
             micStatusMessage = "Grant Microphone & Speech access"
             onActiveListeningCancelled?()
             return
+        }
+
+        if speechRecognizer == nil || speechRecognizer?.isAvailable == false {
+            speechRecognizer = Self.selectBestEnglishRecognizer()
+            activeLocaleIdentifier = speechRecognizer?.locale.identifier ?? "en-US"
         }
 
         teardownRecognitionOnly()
@@ -175,7 +227,7 @@ final class AudioVoiceEngine: ObservableObject {
     }
 
     /// Pauses speech recognition while Sia thinks or speaks.
-    /// Keeps the audio engine warm if wake-word standby is enabled (zero restart lag!),
+    /// Keeps the audio engine warm if wake-word standby is enabled (0ms restart lag!),
     /// or releases mic hardware completely if wake-word is off.
     func stopListeningForProcessing() {
         teardownRecognitionOnly()
@@ -216,18 +268,25 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         let bridge = tapBridge
-        // Small 512-frame tap (~10.6ms at 48kHz) cuts audio capture latency in half
+        // Small 512-frame tap (~10.6ms at 48kHz) minimizes audio capture delay
         inputNode.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { [weak self] buffer, _ in
             bridge.appendIfActive(buffer)
             let (rms, bands) = Self.computeAudioMetrics(from: buffer)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // Only push UI meter updates while actively listening (saves MainActor CPU in standby!)
-                if case .activeListening = self.mode {
-                    self.audioLevel = self.audioLevel * 0.52 + rms * 0.48
+                switch self.mode {
+                case .activeListening:
+                    self.audioLevel = self.audioLevel * 0.50 + rms * 0.50
                     for i in 0..<min(self.spectrumBands.count, bands.count) {
-                        self.spectrumBands[i] = self.spectrumBands[i] * 0.48 + bands[i] * 0.52
+                        self.spectrumBands[i] = self.spectrumBands[i] * 0.46 + bands[i] * 0.54
                     }
+                case .wakeWordStandby:
+                    self.lastStandbyRMS = rms
+                    if rms > 0.055 {
+                        self.lastStandbyVoiceActivity = Date()
+                    }
+                case .stopped:
+                    break
                 }
             }
         }
@@ -255,8 +314,8 @@ final class AudioVoiceEngine: ObservableObject {
         silenceTimer = nil
         noSpeechTimeoutTimer?.invalidate()
         noSpeechTimeoutTimer = nil
-        standbyRecycleTimer?.invalidate()
-        standbyRecycleTimer = nil
+        standbyHealthTimer?.invalidate()
+        standbyHealthTimer = nil
 
         tapBridge.setRequest(nil, feeding: false)
         recognitionRequest?.endAudio()
@@ -289,21 +348,30 @@ final class AudioVoiceEngine: ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // Use .search in BOTH standby and active modes so Apple emits partial words immediately
-        // (.dictation introduces 350–900ms buffering lag!)
-        request.taskHint = .search
+        // `.confirmation` in standby optimizes Apple's decoder for instant short wake names ("Sia" / "Hey Sia"),
+        // while `.search` in active mode handles full voice queries crisply.
+        request.taskHint = forStandby ? .confirmation : .search
         if recognizer.supportsOnDeviceRecognition && !forceCloudFallback {
             request.requiresOnDeviceRecognition = true
         }
-        request.contextualStrings = [
-            "Sia", "Hey Sia", "Hi Sia", "OK Sia", "Siya",
-            settings.wakePhrase, settings.coreWakeName,
-            "Google Chrome", "YouTube", "Safari", "Spotify", "WhatsApp",
-            "VS Code", "Notion", "Terminal", "Finder", "Notes", "Slack", "Discord",
-            "Documents", "Desktop", "Downloads", "Folder",
-            "timer", "remind me", "screenshot", "clipboard", "summarize",
-            "brightness", "volume", "dark mode", "battery", "pause", "next track"
-        ]
+        if forStandby {
+            // Keep standby contextual strings laser-focused on the wake name so Apple boosts its score heavily!
+            request.contextualStrings = [
+                "Sia", "Hey Sia", "Hi Sia", "OK Sia", "Siya", "Hey Siya",
+                settings.wakePhrase, settings.coreWakeName,
+                "open", "play", "timer", "volume", "screenshot"
+            ]
+        } else {
+            request.contextualStrings = [
+                "Sia", "Hey Sia", "Siya",
+                settings.wakePhrase, settings.coreWakeName,
+                "Google Chrome", "YouTube", "Safari", "Spotify", "WhatsApp",
+                "VS Code", "Notion", "Terminal", "Finder", "Notes", "Slack", "Discord",
+                "Documents", "Desktop", "Downloads", "Folder",
+                "timer", "remind me", "screenshot", "clipboard", "summarize",
+                "brightness", "volume", "dark mode", "battery", "pause", "next track"
+            ]
+        }
 
         recognitionRequest = request
         tapBridge.setRequest(request, feeding: true)
@@ -324,7 +392,7 @@ final class AudioVoiceEngine: ObservableObject {
                     }
                     if case .wakeWordStandby = self.mode {
                         self.consecutiveStandbyErrors += 1
-                        let backoff = min(1.2, 0.14 * Double(self.consecutiveStandbyErrors))
+                        let backoff = min(1.0, 0.12 * Double(self.consecutiveStandbyErrors))
                         self.scheduleStandbyRestart(after: backoff)
                     } else if case .activeListening = self.mode {
                         let trimmed = self.currentActiveUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -339,11 +407,32 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         if forStandby {
-            standbyRecycleTimer?.invalidate()
-            standbyRecycleTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: false) { [weak self] _ in
+            standbyTaskStartedAt = Date()
+            standbyHealthTimer?.invalidate()
+            // Voice-activity-aware freshness monitor: silently recycles during quiet pauses
+            // so Apple's speech recognizer NEVER hibernates or gets bogged down by old room chatter!
+            standbyHealthTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, case .wakeWordStandby = self.mode else { return }
-                    self.startWakeWordStandby()
+                    let now = Date()
+                    let taskAge = now.timeIntervalSince(self.standbyTaskStartedAt)
+                    let quietFor = now.timeIntervalSince(self.lastStandbyVoiceActivity)
+                    let currentlyQuiet = self.lastStandbyRMS < 0.045 && quietFor >= 1.6
+
+                    // 1. Flush non-wake room chatter promptly once room goes quiet
+                    if self.standbySawNonWakeText && currentlyQuiet {
+                        self.startWakeWordStandby()
+                        return
+                    }
+                    // 2. Keep silent standby task permanently warm (< 16s old) without ever interrupting speech
+                    if taskAge >= 16.0 && currentlyQuiet {
+                        self.startWakeWordStandby()
+                        return
+                    }
+                    // 3. Hard ceiling before Apple's 60s task timeout
+                    if taskAge >= 48.0 {
+                        self.startWakeWordStandby()
+                    }
                 }
             }
         }
@@ -370,38 +459,45 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
-    // MARK: - Instant Wake Word & Active Transcript Logic
+    // MARK: - First-Try Instant Wake Detection & Active Transcript Logic
 
     private func handleRecognitionResult(_ result: SFSpeechRecognitionResult) {
         switch mode {
         case .wakeWordStandby:
-            // Scan top 3 transcription hypotheses so wake triggers on the earliest phoneme frame!
-            let candidates = Array(result.transcriptions.prefix(3)).map(\.formattedString)
-            for candidateText in candidates {
-                if let match = matchWakePhrase(in: candidateText, preferLastOccurrence: true) {
-                    guard Date().timeIntervalSince(lastWakeTriggerDate) > 1.1 else { return }
-                    lastWakeTriggerDate = Date()
+            let bestText = result.bestTranscription.formattedString
+            if !bestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                standbySawNonWakeText = true
+                lastHeardStandbySnippet = String(bestText.suffix(42))
+            }
 
-                    mode = .activeListening(pushToTalk: false)
-                    isOneShotFromWake = true
-                    wakeMatchedPrefixNormalized = match.prefixBeforeRemainder
-                    wakeMatchedCharCount = candidateText.count - match.remainder.count
-                    standbyRecycleTimer?.invalidate()
-                    standbyRecycleTimer = nil
-
-                    let cleanRemainder = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
-                    liveTranscript = cleanRemainder
-                    currentActiveUtterance = cleanRemainder
-                    hasDetectedSpeech = !cleanRemainder.isEmpty
-
-                    onWakeWordDetected?(cleanRemainder.isEmpty ? nil : cleanRemainder)
-
-                    if hasDetectedSpeech {
-                        scheduleAdaptiveSilenceEndpoint(for: cleanRemainder)
-                    } else {
-                        scheduleNoSpeechTimeout()
-                    }
+            // 1. Check ALL transcription hypotheses (often hypothesis #2/#3 has "Sia" 300ms earlier!)
+            for transcription in result.transcriptions.prefix(6) {
+                if let match = matchWakePhrase(in: transcription.formattedString, preferLastOccurrence: true) {
+                    triggerInstantWake(rawMatchedText: transcription.formattedString, match: match)
                     return
+                }
+            }
+
+            // 2. Check per-word `alternativeSubstrings` on the most recent spoken segments!
+            //    Apple frequently keeps "Sia"/"Siya" inside alternativeSubstrings even when bestTranscription guesses "see"/"siri"!
+            let recentSegments = Array(result.bestTranscription.segments.suffix(3))
+            for (idx, seg) in recentSegments.enumerated() {
+                let prevWord = idx > 0 ? recentSegments[idx - 1].substring.lowercased() : ""
+                let hasGreetingPrefix = ["hey", "hi", "ok", "okay", "hello", "yo"].contains(prevWord)
+                let alts = [seg.substring] + seg.alternativeSubstrings
+                for alt in alts {
+                    let normAlt = normalizeForWake(alt)
+                    if isDirectAlternativeWakeMatch(normAlt, precededByGreeting: hasGreetingPrefix) {
+                        // Compute trailing text after this segment
+                        let tailSegments = recentSegments.dropFirst(idx + 1).map(\.substring).joined(separator: " ")
+                        let prefixNorm = normalizeForWake(bestText)
+                        let fakeMatch = WakeMatch(
+                            prefixBeforeRemainder: tailSegments.isEmpty ? prefixNorm : "",
+                            remainder: tailSegments
+                        )
+                        triggerInstantWake(rawMatchedText: bestText, match: fakeMatch)
+                        return
+                    }
                 }
             }
 
@@ -410,8 +506,6 @@ final class AudioVoiceEngine: ObservableObject {
             var utterance = text
 
             if isOneShotFromWake {
-                // Use the earliest matching occurrence after the pre-wake prefix so mentioning "Sia"
-                // later inside the user's command NEVER chops off the command!
                 let normalizedFull = normalizeForWake(text)
                 if !wakeMatchedPrefixNormalized.isEmpty,
                    normalizedFull.hasPrefix(wakeMatchedPrefixNormalized) {
@@ -444,6 +538,51 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
+    private func triggerInstantWake(rawMatchedText: String, match: WakeMatch) {
+        guard Date().timeIntervalSince(lastWakeTriggerDate) > 0.9 else { return }
+        lastWakeTriggerDate = Date()
+
+        mode = .activeListening(pushToTalk: false)
+        isOneShotFromWake = true
+        wakeMatchedPrefixNormalized = match.prefixBeforeRemainder
+        wakeMatchedCharCount = max(0, rawMatchedText.count - match.remainder.count)
+        standbyHealthTimer?.invalidate()
+        standbyHealthTimer = nil
+        standbySawNonWakeText = false
+
+        let cleanRemainder = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        liveTranscript = cleanRemainder
+        currentActiveUtterance = cleanRemainder
+        hasDetectedSpeech = !cleanRemainder.isEmpty
+
+        onWakeWordDetected?(cleanRemainder.isEmpty ? nil : cleanRemainder)
+
+        if hasDetectedSpeech {
+            scheduleAdaptiveSilenceEndpoint(for: cleanRemainder)
+        } else {
+            scheduleNoSpeechTimeout()
+        }
+    }
+
+    private func isDirectAlternativeWakeMatch(_ normWord: String, precededByGreeting: Bool) -> Bool {
+        guard !normWord.isEmpty else { return false }
+        let core = settings.coreWakeName
+        if normWord == core { return true }
+        if core == "sia" {
+            let directAlts: Set<String> = ["sia", "siya", "siah", "sya", "seia", "shia", "shiya", "shea", "sira", "syra", "zia", "thea", "tia"]
+            if settings.instantNameWake && directAlts.contains(normWord) {
+                return true
+            }
+            if precededByGreeting {
+                let prefixedAlts: Set<String> = ["see", "sea", "she", "c", "cia", "cya", "dia", "diya", "ria", "riya", "lia", "mia", "sierra", "sienna"]
+                if directAlts.contains(normWord) || prefixedAlts.contains(normWord) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private struct WakeMatch {
         let prefixBeforeRemainder: String
         let remainder: String
@@ -456,8 +595,8 @@ final class AudioVoiceEngine: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Strict word-boundary wake-phrase matching ("Sia", "Hey Sia", etc.).
-    /// Never false-triggers on substrings like "Asia", "amnesia", or "fantasia".
+    /// Strict word-boundary wake-phrase matching ("Sia", "Hey Sia", phonetic variants).
+    /// Never false-triggers on substrings inside words like "Asia", "amnesia", or "fantasia".
     private func matchWakePhrase(in rawText: String, preferLastOccurrence: Bool) -> WakeMatch? {
         let normalized = normalizeForWake(rawText)
         guard !normalized.isEmpty else { return nil }
@@ -486,7 +625,7 @@ final class AudioVoiceEngine: ObservableObject {
     }
 
     /// Adaptive endpointing: crisp short actions execute ~0.65s after you stop speaking;
-    /// longer thoughts or dangling prepositions get more breathing room (~1.15s).
+    /// longer thoughts or dangling prepositions get more breathing room (~1.18s).
     private func scheduleAdaptiveSilenceEndpoint(for transcript: String) {
         silenceTimer?.invalidate()
 

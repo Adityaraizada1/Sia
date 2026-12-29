@@ -297,14 +297,17 @@ struct MenuBarPopoverView: View {
         .padding(16)
         .frame(width: 288)
         .background(
-            LinearGradient(
-                colors: [
-                    Color(red: 0.055, green: 0.062, blue: 0.105).opacity(0.96),
-                    Color(red: 0.028, green: 0.032, blue: 0.058).opacity(0.98)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.06, green: 0.10, blue: 0.18).opacity(0.76),
+                        Color(red: 0.04, green: 0.06, blue: 0.12).opacity(0.84)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
         )
         .preferredColorScheme(.dark)
     }
@@ -389,7 +392,22 @@ struct SettingsView: View {
 
                 TextField("Wake Phrase", text: $settings.wakePhrase)
                     .textFieldStyle(.roundedBorder)
-                Text("Responds instantly when you call “Sia” or “Hey Sia” with word-boundary protection. Turn wake listening off to keep the mic 100% off until you press ⌥⌥.")
+                HStack(spacing: 6) {
+                    Text("Speech Locale:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(coordinator.voiceEngine.activeLocaleIdentifier)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                    if !coordinator.voiceEngine.lastHeardStandbySnippet.isEmpty {
+                        Spacer()
+                        Text("Last heard: “\(coordinator.voiceEngine.lastHeardStandbySnippet)”")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Text("Responds on the first try when you call “Sia” or “Hey Sia” using your Mac's native English locale. Turn wake listening off to keep the mic 100% off until you press ⌥⌥.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

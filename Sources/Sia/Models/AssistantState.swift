@@ -254,8 +254,9 @@ final class SiaSettings: ObservableObject {
         return stripped.isEmpty ? "sia" : stripped
     }
 
-    /// Phonetic variants matched with strict word-boundaries so calling "Sia" or "Hey Sia" triggers instantly
-    /// without false-triggering on substrings like "Asia" or "amnesia".
+    /// Phonetic variants matched with strict word-boundaries so calling "Sia" or "Hey Sia" triggers
+    /// on the very first try across US, UK, and Indian English accents without false-triggering on
+    /// substrings like "Asia" or "amnesia".
     var wakePhraseVariants: [String] {
         let base = wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let name = coreWakeName
@@ -264,15 +265,28 @@ final class SiaSettings: ObservableObject {
 
         if name == "sia" {
             let prefixes = ["hey ", "hi ", "ok ", "okay ", "hello ", "yo "]
-            let nameForms = ["sia", "siya", "see ya", "see a", "seeya", "cia", "sya", "thea", "tia", "zia"]
+            // With an explicit wake prefix ("hey ..."), Apple's on-device STT frequently emits close
+            // phonetic renderings like "hey see", "hey sea", "hey shia", "hey sira", "hey diya", etc.
+            let prefixedNameForms = [
+                "sia", "siya", "siah", "sya", "seia", "siyah",
+                "see ya", "see a", "seeya", "sea ya", "see", "sea",
+                "shia", "shiya", "shea", "sheer", "she",
+                "sira", "syra", "sierra", "sienna", "cya", "cia", "c a", "c",
+                "thea", "tia", "zia", "ria", "riya", "dia", "diya", "lia", "mia", "nia"
+            ]
             for p in prefixes {
-                for n in nameForms {
+                for n in prefixedNameForms {
                     variants.append(p + n)
                 }
             }
-            // Instant direct name wake ("Sia", "Siya", "Sya") with strict word boundary
+            // Standalone direct name calling ("Sia"!) — tight list with strict word boundaries
+            // so everyday words like "see" or "she" never false-trigger without a prefix.
             if instantNameWake {
-                variants.append(contentsOf: ["sia", "siya", "sya", "zia", "thea"])
+                variants.append(contentsOf: [
+                    "sia", "siya", "siah", "sya", "seia", "siyah",
+                    "shia", "shiya", "shea", "sira", "syra", "sierra",
+                    "see ya", "seeya", "zia", "thea", "tia", "cia", "cya"
+                ])
             }
         } else {
             variants.append("hey \(name)")

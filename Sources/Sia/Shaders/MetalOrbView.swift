@@ -9,9 +9,9 @@ struct OrbUniforms {
     var padding: Float = 0
 }
 
-/// Sculptural Obsidian-Core Celestial Emblem rendered at 60fps on Metal.
-/// Features a deep velvety obsidian vessel housing crisp, high-contrast 3D braided plasma filaments
-/// with incandescent wave intersections and a hairline chromatic rim (auto-pauses when hidden).
+/// ChatGPT-Voice-inspired living liquid sky-cloud sphere rendered at 60fps on Metal.
+/// Uses domain-warped fluid FBM clouds with organic voice-reactive edge ripples
+/// in luminous sky-blue, cerulean, and pearlescent cloud-white (auto-pauses when hidden).
 struct MetalOrbView: NSViewRepresentable {
     var audioLevel: Float
     var mode: Float
@@ -94,7 +94,7 @@ struct MetalOrbView: NSViewRepresentable {
                   let drawable = view.currentDrawable else { return }
 
             smoothedAudio = smoothedAudio * 0.72 + targetAudioLevel * 0.28
-            smoothedMode = smoothedMode * 0.85 + targetMode * 0.15
+            smoothedMode = smoothedMode * 0.86 + targetMode * 0.14
 
             var uniforms = OrbUniforms(
                 time: Float(CACurrentMediaTime() - startTime),
@@ -143,120 +143,124 @@ struct MetalOrbView: NSViewRepresentable {
             return out;
         }
 
-        float2 rot2D(float2 p, float a) {
-            float c = cos(a);
-            float s = sin(a);
-            return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+        // Smooth 2D value noise + FBM for painterly ChatGPT-Voice liquid clouds
+        float hash21(float2 p) {
+            p = fract(p * float2(123.34, 456.21));
+            p += dot(p, p + 45.32);
+            return fract(p.x * p.y);
         }
 
-        // Crisp sculptural 3D-projected orbital ribbon inside obsidian core
-        float ribbonLoop(float2 p, float radius, float eccentricity, float tilt, float wobbleFreq, float wobbleAmp, float t, float sharpness) {
-            float2 q = rot2D(p, tilt);
-            float ang = atan2(q.y, q.x);
-            float2 scaled = float2(q.x, q.y * eccentricity);
-            float r = length(scaled);
-            float targetR = radius + sin(ang * wobbleFreq + t) * wobbleAmp + cos(ang * (wobbleFreq - 1.0) - t * 0.7) * (wobbleAmp * 0.45);
-            float d = abs(r - targetR);
-            // Sharp luminous core + subtle atmospheric bloom
-            float core = exp(-(d * d) / max(0.0004, sharpness));
-            float glow = exp(-(d * d) / max(0.006, sharpness * 11.0)) * 0.34;
-            return core + glow;
+        float valueNoise(float2 p) {
+            float2 i = floor(p);
+            float2 f = fract(p);
+            float2 u = f * f * (3.0 - 2.0 * f);
+            float a = hash21(i);
+            float b = hash21(i + float2(1.0, 0.0));
+            float c = hash21(i + float2(0.0, 1.0));
+            float d = hash21(i + float2(1.0, 1.0));
+            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }
+
+        float fbm(float2 p) {
+            float v = 0.0;
+            float a = 0.52;
+            float2x2 m = float2x2(0.80, -0.60, 0.60, 0.80);
+            for (int i = 0; i < 4; i++) {
+                v += a * valueNoise(p);
+                p = m * p * 2.04 + float2(1.7, 9.2);
+                a *= 0.50;
+            }
+            return v;
         }
 
         fragment float4 orbFragment(VertexOut in [[stage_in]],
                                     constant OrbUniforms &u [[buffer(0)]]) {
             float2 p = in.uv;
             float r = length(p);
+            float angle = atan2(p.y, p.x);
             float t = u.time;
             float amp = clamp(u.audioLevel, 0.0, 1.0);
 
-            // Crisp obsidian vessel with gentle voice-reactive breathing
-            float outerR = 0.84 + amp * 0.035;
-            float vesselMask = smoothstep(outerR + 0.022, outerR - 0.022, r);
-            float rNorm = clamp(r / max(outerR, 0.001), 0.0, 1.0);
-            float angle = atan2(p.y, p.x);
-
-            // Phase weights
+            // Phase blend weights
             float thinkW  = smoothstep(1.2, 2.0, u.mode) * (1.0 - smoothstep(2.1, 2.8, u.mode));
             float speakW  = smoothstep(2.2, 3.0, u.mode) * (1.0 - smoothstep(3.2, 3.8, u.mode));
             float errW    = smoothstep(3.3, 4.0, u.mode);
             float listenW = max(0.0, 1.0 - thinkW - speakW - errW);
 
-            // High-contrast jewel palettes against deep obsidian
-            // Listening: Electric Ice-Cyan + Royal Cobalt + Ultraviolet
-            float3 l1 = float3(0.05, 0.90, 1.00);
-            float3 l2 = float3(0.26, 0.48, 1.00);
-            float3 l3 = float3(0.68, 0.32, 1.00);
+            // Organic liquid boundary ripple (ChatGPT Voice fluid edge motion when speaking/listening!)
+            float edgeAmp = 0.012 + amp * 0.048 + speakW * 0.024 + thinkW * 0.016;
+            float ripple = sin(angle * 3.0 + t * 2.8) * edgeAmp
+                         + cos(angle * 4.0 - t * 2.2) * (edgeAmp * 0.58)
+                         + sin(angle * 2.0 - t * 3.4) * (edgeAmp * 0.42);
+            float baseRadius = 0.78 + amp * 0.055 + ripple;
 
-            // Thinking: Luminous Orchid-Magenta + Warm Champagne Gold + Electric Indigo
-            float3 t1 = float3(1.00, 0.30, 0.74);
-            float3 t2 = float3(1.00, 0.76, 0.28);
-            float3 t3 = float3(0.54, 0.32, 1.00);
+            float sphereMask = smoothstep(baseRadius + 0.026, baseRadius - 0.026, r);
+            float rNorm = clamp(r / max(baseRadius, 0.001), 0.0, 1.0);
+            float z = sqrt(max(0.0, 1.0 - rNorm * rNorm));
 
-            // Speaking: Bioluminescent Mint-Aqua + Ocean Sapphire + Soft Pearl-Violet
-            float3 s1 = float3(0.10, 0.98, 0.82);
-            float3 s2 = float3(0.18, 0.62, 1.00);
-            float3 s3 = float3(0.76, 0.46, 1.00);
+            // Spherical projection so clouds drift across a volumetric liquid globe
+            float2 sp = p * (1.55 - 0.45 * z);
+            float flowSpeed = 0.38 + amp * 0.45 + thinkW * 0.48 + speakW * 0.30;
 
-            // Error: Crisp Coral-Ruby + Warm Amber
-            float3 e1 = float3(1.00, 0.32, 0.36);
-            float3 e2 = float3(1.00, 0.58, 0.24);
-            float3 e3 = float3(0.92, 0.18, 0.46);
+            // Double domain-warped FBM for silky billowing sky-clouds
+            float2 q = float2(
+                fbm(sp + float2(t * flowSpeed * 0.65, -t * flowSpeed * 0.45)),
+                fbm(sp + float2(-t * flowSpeed * 0.50 + 5.2, t * flowSpeed * 0.55 + 1.3))
+            );
+            float2 warp = float2(
+                fbm(sp + 2.6 * q + float2(1.7, 9.2) + t * flowSpeed * 0.35),
+                fbm(sp + 2.6 * q + float2(8.3, 2.8) - t * flowSpeed * 0.30)
+            );
+            float cloud = fbm(sp + 2.4 * warp);
 
-            float3 c1 = l1 * listenW + t1 * thinkW + s1 * speakW + e1 * errW;
-            float3 c2 = l2 * listenW + t2 * thinkW + s2 * speakW + e2 * errW;
-            float3 c3 = l3 * listenW + t3 * thinkW + s3 * speakW + e3 * errW;
+            // Secondary bright crest wave for crisp watercolor depth
+            float crest = smoothstep(0.42, 0.84, cloud + 0.14 * sin(t * 1.4 + q.x * 4.0) + amp * 0.12);
+            float deepPool = smoothstep(0.62, 0.18, cloud);
 
-            float speed = 1.0 + thinkW * 1.15 + amp * 0.95;
-            float baseRad = 0.40 + amp * 0.12 + speakW * 0.04;
-            float wobble = 0.065 + amp * 0.085 + thinkW * 0.03;
+            // ChatGPT Voice Iconic Sky-Blue & Pearl-White Cloud Palettes
+            // Listening: Luminous Sky-Blue + Deep Cerulean + Pure Cloud White
+            float3 lDeep  = float3(0.06, 0.34, 0.82);
+            float3 lMid   = float3(0.24, 0.72, 0.99);
+            float3 lCloud = float3(0.96, 0.99, 1.00);
 
-            // 3 braided 3D-tilted harmonic light rings forming a sculptural celestial iris
-            float ring1 = ribbonLoop(p, baseRad,        1.52,  t * 0.65 * speed,        2.0, wobble,        t * 2.1 * speed, 0.0028);
-            float ring2 = ribbonLoop(p, baseRad * 0.96, 1.56, -t * 0.52 * speed + 1.05, 3.0, wobble * 0.85, -t * 1.8 * speed, 0.0026);
-            float ring3 = ribbonLoop(p, baseRad * 0.92, 1.48,  t * 0.40 * speed + 2.10, 2.0, wobble * 0.95,  t * 2.5 * speed, 0.0030);
+            // Thinking: Soft Periwinkle-Blue + Electric Sky + Pearlescent Cloud White
+            float3 tDeep  = float3(0.22, 0.24, 0.84);
+            float3 tMid   = float3(0.48, 0.64, 1.00);
+            float3 tCloud = float3(0.97, 0.96, 1.00);
 
-            // Central diamond-star energy core (pulses cleanly with voice & thinking)
-            float2 starP = rot2D(p, t * 0.45 * speed);
-            float starCross = exp(-(abs(starP.x) * 14.0 + abs(starP.y) * 5.2)) + exp(-(abs(starP.y) * 14.0 + abs(starP.x) * 5.2));
-            float centerCore = exp(-(r * r) / (0.042 + amp * 0.045)) * (0.52 + amp * 0.55 + thinkW * 0.25);
+            // Speaking: Vibrant Aqua-Sky + Bright Azure + Sunlit White Swell
+            float3 sDeep  = float3(0.04, 0.48, 0.86);
+            float3 sMid   = float3(0.18, 0.84, 0.98);
+            float3 sCloud = float3(0.98, 1.00, 1.00);
 
-            // Deep velvety obsidian interior with subtle inner depth vignette
-            float3 obsidian = float3(0.022, 0.026, 0.048) * (1.15 - 0.45 * rNorm * rNorm);
-            float3 col = obsidian;
+            // Error: Soft Coral-Peach + Warm Cloud White
+            float3 eDeep  = float3(0.86, 0.26, 0.32);
+            float3 eMid   = float3(0.98, 0.54, 0.44);
+            float3 eCloud = float3(1.00, 0.96, 0.95);
 
-            // Additive luminous filaments
-            col += c1 * ring1 * (0.72 + amp * 0.35);
-            col += c2 * ring2 * (0.64 + amp * 0.32);
-            col += c3 * ring3 * (0.58 + amp * 0.28);
+            float3 cDeep  = lDeep  * listenW + tDeep  * thinkW + sDeep  * speakW + eDeep  * errW;
+            float3 cMid   = lMid   * listenW + tMid   * thinkW + sMid   * speakW + eMid   * errW;
+            float3 cCloud = lCloud * listenW + tCloud * thinkW + sCloud * speakW + eCloud * errW;
 
-            // Incandescent white-hot highlights where ribbons intersect
-            float overlap = clamp(ring1 * ring2 + ring2 * ring3 + ring1 * ring3, 0.0, 2.0);
-            col += float3(0.94, 0.98, 1.00) * overlap * 0.42;
+            // Mix deep azure pools -> sky midtones -> billowing pearl-white clouds
+            float3 col = mix(cMid, cDeep, deepPool * 0.82);
+            col = mix(col, cCloud, crest * (0.78 + amp * 0.16));
 
-            // Crisp central energy star + core glow
-            col += mix(c1, float3(1.0), 0.68) * centerCore * 0.72;
-            col += float3(0.96, 0.99, 1.0) * starCross * (0.20 + amp * 0.30 + thinkW * 0.22);
+            // Soft volumetric daylight shading (top-illuminated atmospheric cloud globe, no harsh white dot)
+            float dayShade = 0.86 + 0.18 * clamp(p.y * 0.65 + z * 0.55, 0.0, 1.0);
+            col *= dayShade;
 
-            // Gentle filmic tone-map so colors stay electric & crisp (never muddy pastel)
-            col = col / (1.0 + col * 0.48);
+            // Delicate luminous Fresnel rim (airy sky-white glow along outer edge)
+            float fresnel = pow(rNorm, 3.2);
+            col = mix(col, cCloud, fresnel * 0.46);
 
-            // Razor-thin chromatic bezel edge (gives luxury hardware precision, NO fake white dot!)
-            float bezelRing = exp(-pow((rNorm - 0.955) * 28.0, 2.0));
-            float bezelShift = sin(angle * 2.0 - t * 1.2) * 0.5 + 0.5;
-            float3 bezelColor = mix(mix(c1, c3, bezelShift), float3(0.95, 0.98, 1.0), 0.38);
-            // Delicate top-edge specular glass arc
-            float topArc = smoothstep(0.25, 0.95, p.y / max(r, 0.001)) * bezelRing * 0.55;
+            // Soft sky atmospheric halo outside the sphere
+            float haloD = max(0.0, r - baseRadius * 0.90) * 5.8;
+            float outerGlow = exp(-(haloD * haloD)) * (0.28 + amp * 0.28);
+            float3 haloCol = mix(cMid, cCloud, 0.35);
 
-            float3 sphereColor = col + bezelColor * bezelRing * (0.48 + amp * 0.28) + float3(1.0) * topArc;
-
-            // Tight, refined outer aura (never muddy)
-            float haloD = max(0.0, r - outerR * 0.94) * 7.5;
-            float outerAura = exp(-(haloD * haloD)) * (0.24 + amp * 0.26);
-            float3 auraColor = mix(c1, c3, sin(angle + t) * 0.5 + 0.5);
-
-            float3 finalRGB = sphereColor * vesselMask + auraColor * outerAura * (1.0 - vesselMask * 0.85);
-            float finalA = clamp(vesselMask * 0.995 + outerAura * 0.46, 0.0, 1.0);
+            float3 finalRGB = col * sphereMask + haloCol * outerGlow * (1.0 - sphereMask * 0.82);
+            float finalA = clamp(sphereMask * 0.99 + outerGlow * 0.45, 0.0, 1.0);
 
             return float4(finalRGB, finalA);
         }

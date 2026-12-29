@@ -48,59 +48,72 @@ func renderPNG(px: Int) -> Data? {
     let corner = size * 0.225
     let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: corner, yRadius: corner)
 
-    // Deep obsidian squircle base
+    // Clean deep frosted-sky glass squircle background
     if let bgGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.055, green: 0.065, blue: 0.115, alpha: 1.0),
-        NSColor(calibratedRed: 0.015, green: 0.018, blue: 0.036, alpha: 1.0)
+        NSColor(calibratedRed: 0.09, green: 0.16, blue: 0.28, alpha: 1.0),
+        NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.14, alpha: 1.0)
     ]) {
         bgGrad.draw(in: cardPath, angle: -90)
     }
 
-    // Subtle deep cobalt-cyan radial ambience
-    let center = NSPoint(x: size * 0.5, y: size * 0.5)
+    // Soft sky halo behind the fluid cloud sphere
     let haloRect = rect.insetBy(dx: size * 0.14, dy: size * 0.14)
     let haloPath = NSBezierPath(ovalIn: haloRect)
     if let haloGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.05, green: 0.85, blue: 1.0, alpha: 0.26),
-        NSColor(calibratedRed: 0.45, green: 0.24, blue: 0.98, alpha: 0.10),
-        NSColor(calibratedRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
-    ], atLocations: [0.0, 0.5, 1.0], colorSpace: .deviceRGB) {
+        NSColor(calibratedRed: 0.22, green: 0.78, blue: 1.0, alpha: 0.42),
+        NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.92, alpha: 0.0)
+    ]) {
         haloGrad.draw(in: haloPath, relativeCenterPosition: .zero)
     }
 
-    // Sculptural braided orbital light rings matching the live Metal emblem
-    let ringConfigs: [(angleDeg: CGFloat, rx: CGFloat, ry: CGFloat, color: NSColor, width: CGFloat)] = [
-        (32,  size * 0.275, size * 0.165, NSColor(calibratedRed: 0.05, green: 0.90, blue: 1.0, alpha: 0.95), max(1.6, size * 0.026)),
-        (-28, size * 0.265, size * 0.160, NSColor(calibratedRed: 0.34, green: 0.50, blue: 1.0, alpha: 0.90), max(1.5, size * 0.024)),
-        (88,  size * 0.255, size * 0.155, NSColor(calibratedRed: 0.72, green: 0.34, blue: 1.0, alpha: 0.88), max(1.4, size * 0.022))
+    // ChatGPT-Voice-inspired Sky-Blue & Pearl-White Fluid Cloud Sphere
+    let orbRect = rect.insetBy(dx: size * 0.22, dy: size * 0.22)
+    let orbPath = NSBezierPath(ovalIn: orbRect)
+
+    cg.saveGState()
+    orbPath.addClip()
+
+    // Base cerulean-sky gradient
+    if let baseGrad = NSGradient(colors: [
+        NSColor(calibratedRed: 0.36, green: 0.84, blue: 1.0, alpha: 1.0),
+        NSColor(calibratedRed: 0.12, green: 0.56, blue: 0.96, alpha: 1.0),
+        NSColor(calibratedRed: 0.06, green: 0.28, blue: 0.76, alpha: 1.0)
+    ], atLocations: [0.0, 0.52, 1.0], colorSpace: .deviceRGB) {
+        baseGrad.draw(in: orbRect, angle: -60)
+    }
+
+    // Painterly billowing pearl-white cloud puffs inside the liquid sphere
+    let cloudPuffs: [(dx: CGFloat, dy: CGFloat, r: CGFloat, alpha: CGFloat)] = [
+        (-0.14,  0.16, 0.34, 0.92),
+        ( 0.16,  0.08, 0.28, 0.78),
+        (-0.04, -0.14, 0.30, 0.55),
+        ( 0.18, -0.18, 0.22, 0.40)
     ]
-
-    for ring in ringConfigs {
-        cg.saveGState()
-        cg.translateBy(x: center.x, y: center.y)
-        cg.rotate(by: ring.angleDeg * .pi / 180.0)
-        cg.setShadow(offset: .zero, blur: size * 0.045, color: ring.color.cgColor)
-        cg.setStrokeColor(ring.color.cgColor)
-        cg.setLineWidth(ring.width)
-        let ellipse = CGRect(x: -ring.rx, y: -ring.ry, width: ring.rx * 2, height: ring.ry * 2)
-        cg.strokeEllipse(in: ellipse)
-        cg.restoreGState()
+    for puff in cloudPuffs {
+        let cx = size * (0.5 + puff.dx)
+        let cy = size * (0.5 + puff.dy)
+        let rad = size * puff.r
+        let puffRect = NSRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2)
+        let puffPath = NSBezierPath(ovalIn: puffRect)
+        if let g = NSGradient(colors: [
+            NSColor(calibratedRed: 0.98, green: 0.995, blue: 1.0, alpha: puff.alpha),
+            NSColor(calibratedRed: 0.72, green: 0.92, blue: 1.0, alpha: puff.alpha * 0.35),
+            NSColor(calibratedRed: 0.30, green: 0.78, blue: 1.0, alpha: 0.0)
+        ], atLocations: [0.0, 0.55, 1.0], colorSpace: .deviceRGB) {
+            g.draw(in: puffPath, relativeCenterPosition: .zero)
+        }
     }
 
-    // Incandescent central star-core
-    let coreRect = NSRect(x: center.x - size * 0.11, y: center.y - size * 0.11, width: size * 0.22, height: size * 0.22)
-    let corePath = NSBezierPath(ovalIn: coreRect)
-    if let coreGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
-        NSColor(calibratedRed: 0.25, green: 0.92, blue: 1.0, alpha: 0.82),
-        NSColor(calibratedRed: 0.25, green: 0.52, blue: 1.0, alpha: 0.0)
-    ], atLocations: [0.0, 0.42, 1.0], colorSpace: .deviceRGB) {
-        coreGrad.draw(in: corePath, relativeCenterPosition: .zero)
-    }
+    // Airy fresnel edge gleam on the sphere
+    NSColor.white.withAlphaComponent(0.35).setStroke()
+    orbPath.lineWidth = max(1.2, size * 0.015)
+    orbPath.stroke()
 
-    // Precision metallic squircle rim
-    NSColor.white.withAlphaComponent(0.20).setStroke()
-    cardPath.lineWidth = max(1.0, size * 0.011)
+    cg.restoreGState()
+
+    // Crisp Liquid Glass squircle bevel highlight
+    NSColor.white.withAlphaComponent(0.28).setStroke()
+    cardPath.lineWidth = max(1.0, size * 0.012)
     cardPath.stroke()
 
     NSGraphicsContext.restoreGraphicsState()
