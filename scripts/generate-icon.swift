@@ -8,7 +8,6 @@ guard CommandLine.arguments.count > 1 else {
 
 let outputPath = CommandLine.arguments[1]
 
-// Standard macOS ICNS PNG-backed icon types
 let entries: [(tag: String, px: Int)] = [
     ("icp4", 16),
     ("icp5", 32),
@@ -39,47 +38,69 @@ func renderPNG(px: Int) -> Data? {
     rep.size = NSSize(width: size, height: size)
 
     NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    let ctx = NSGraphicsContext(bitmapImageRep: rep)
+    NSGraphicsContext.current = ctx
+    guard let cg = ctx?.cgContext else { return nil }
 
     let rect = NSRect(x: 0, y: 0, width: size, height: size)
     let inset = size * 0.08
     let cardRect = rect.insetBy(dx: inset, dy: inset)
-    let corner = size * 0.22
+    let corner = size * 0.225
     let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: corner, yRadius: corner)
 
-    // Deep obsidian squircle background
+    // Deep obsidian squircle base
     if let bgGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.18, alpha: 1.0),
-        NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.09, alpha: 1.0)
+        NSColor(calibratedRed: 0.055, green: 0.065, blue: 0.115, alpha: 1.0),
+        NSColor(calibratedRed: 0.015, green: 0.018, blue: 0.036, alpha: 1.0)
     ]) {
         bgGrad.draw(in: cardPath, angle: -90)
     }
 
-    // Outer ambient cyan-violet glow
+    // Subtle deep cobalt-cyan radial ambience
+    let center = NSPoint(x: size * 0.5, y: size * 0.5)
     let haloRect = rect.insetBy(dx: size * 0.14, dy: size * 0.14)
     let haloPath = NSBezierPath(ovalIn: haloRect)
     if let haloGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.05, green: 0.85, blue: 1.0, alpha: 0.34),
-        NSColor(calibratedRed: 0.45, green: 0.25, blue: 0.98, alpha: 0.0)
-    ]) {
+        NSColor(calibratedRed: 0.05, green: 0.85, blue: 1.0, alpha: 0.26),
+        NSColor(calibratedRed: 0.45, green: 0.24, blue: 0.98, alpha: 0.10),
+        NSColor(calibratedRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
+    ], atLocations: [0.0, 0.5, 1.0], colorSpace: .deviceRGB) {
         haloGrad.draw(in: haloPath, relativeCenterPosition: .zero)
     }
 
-    // Luminous plasma orb centerpiece
-    let orbRect = rect.insetBy(dx: size * 0.24, dy: size * 0.24)
-    let orbPath = NSBezierPath(ovalIn: orbRect)
-    if let orbGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.86, green: 0.99, blue: 1.0, alpha: 1.0),
-        NSColor(calibratedRed: 0.04, green: 0.84, blue: 1.0, alpha: 0.96),
-        NSColor(calibratedRed: 0.28, green: 0.36, blue: 0.98, alpha: 0.94),
-        NSColor(calibratedRed: 0.62, green: 0.22, blue: 0.96, alpha: 0.88)
-    ], atLocations: [0.0, 0.36, 0.72, 1.0], colorSpace: .deviceRGB) {
-        orbGrad.draw(in: orbPath, relativeCenterPosition: NSPoint(x: -0.18, y: 0.20))
+    // Sculptural braided orbital light rings matching the live Metal emblem
+    let ringConfigs: [(angleDeg: CGFloat, rx: CGFloat, ry: CGFloat, color: NSColor, width: CGFloat)] = [
+        (32,  size * 0.275, size * 0.165, NSColor(calibratedRed: 0.05, green: 0.90, blue: 1.0, alpha: 0.95), max(1.6, size * 0.026)),
+        (-28, size * 0.265, size * 0.160, NSColor(calibratedRed: 0.34, green: 0.50, blue: 1.0, alpha: 0.90), max(1.5, size * 0.024)),
+        (88,  size * 0.255, size * 0.155, NSColor(calibratedRed: 0.72, green: 0.34, blue: 1.0, alpha: 0.88), max(1.4, size * 0.022))
+    ]
+
+    for ring in ringConfigs {
+        cg.saveGState()
+        cg.translateBy(x: center.x, y: center.y)
+        cg.rotate(by: ring.angleDeg * .pi / 180.0)
+        cg.setShadow(offset: .zero, blur: size * 0.045, color: ring.color.cgColor)
+        cg.setStrokeColor(ring.color.cgColor)
+        cg.setLineWidth(ring.width)
+        let ellipse = CGRect(x: -ring.rx, y: -ring.ry, width: ring.rx * 2, height: ring.ry * 2)
+        cg.strokeEllipse(in: ellipse)
+        cg.restoreGState()
     }
 
-    // Crisp rim highlight
-    NSColor.white.withAlphaComponent(0.22).setStroke()
-    cardPath.lineWidth = max(1.0, size * 0.012)
+    // Incandescent central star-core
+    let coreRect = NSRect(x: center.x - size * 0.11, y: center.y - size * 0.11, width: size * 0.22, height: size * 0.22)
+    let corePath = NSBezierPath(ovalIn: coreRect)
+    if let coreGrad = NSGradient(colors: [
+        NSColor(calibratedRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+        NSColor(calibratedRed: 0.25, green: 0.92, blue: 1.0, alpha: 0.82),
+        NSColor(calibratedRed: 0.25, green: 0.52, blue: 1.0, alpha: 0.0)
+    ], atLocations: [0.0, 0.42, 1.0], colorSpace: .deviceRGB) {
+        coreGrad.draw(in: corePath, relativeCenterPosition: .zero)
+    }
+
+    // Precision metallic squircle rim
+    NSColor.white.withAlphaComponent(0.20).setStroke()
+    cardPath.lineWidth = max(1.0, size * 0.011)
     cardPath.stroke()
 
     NSGraphicsContext.restoreGraphicsState()

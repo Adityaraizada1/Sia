@@ -45,8 +45,8 @@ final class FloatingHUDPanel: NSPanel {
 
         let visibleFrame = screen.visibleFrame
         let x = visibleFrame.midX - (width / 2.0)
-        // 32pt transparent top margin inside SwiftUI keeps soft shadows & upward glide unclipped
-        let y = visibleFrame.maxY - height + 20.0
+        // 26pt transparent top margin inside SwiftUI keeps soft glow & drop-in glide unclipped right below menu bar
+        let y = visibleFrame.maxY - height + 18.0
         return NSRect(x: round(x), y: round(y), width: width, height: height)
     }
 

@@ -296,7 +296,16 @@ struct MenuBarPopoverView: View {
         }
         .padding(16)
         .frame(width: 288)
-        .background(Color(red: 0.08, green: 0.09, blue: 0.13).opacity(0.94))
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.055, green: 0.062, blue: 0.105).opacity(0.96),
+                    Color(red: 0.028, green: 0.032, blue: 0.058).opacity(0.98)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .preferredColorScheme(.dark)
     }
 
