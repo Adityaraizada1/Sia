@@ -1,6 +1,7 @@
 import Cocoa
 import SwiftUI
 import Combine
+import ServiceManagement
 
 @main
 struct SiaEntryPoint {
@@ -8,8 +9,8 @@ struct SiaEntryPoint {
         let app = NSApplication.shared
         let delegate = SiaAppDelegate()
         app.delegate = delegate
-        // Full first-class macOS application (appears in Dock, Launchpad, Spotlight, Cmd+Tab)
-        app.setActivationPolicy(.regular)
+        let menuBarOnly = UserDefaults.standard.bool(forKey: "sia.menuBarOnlyMode")
+        app.setActivationPolicy(menuBarOnly ? .accessory : .regular)
         app.run()
     }
 }
@@ -39,6 +40,31 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateMenuBarIcon(for: phase)
             }
             .store(in: &cancellables)
+
+        settings.$menuBarOnlyMode
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { menuBarOnly in
+                NSApp.setActivationPolicy(menuBarOnly ? .accessory : .regular)
+            }
+            .store(in: &cancellables)
+
+        settings.$launchAtLogin
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                self?.applyLaunchAtLogin(enabled: enabled)
+            }
+            .store(in: &cancellables)
+
+        // Reflect real macOS Login Item status in settings
+        if Bundle.main.bundleIdentifier != nil {
+            let status = SMAppService.mainApp.status
+            if status == .enabled && !settings.launchAtLogin {
+                settings.launchAtLogin = true
+            }
+        }
 
         if !settings.hasCompletedOnboarding || !permissions.allCorePermissionsGranted {
             openOnboardingWindow()
@@ -75,6 +101,19 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         coordinator.shutdown()
+    }
+
+    private func applyLaunchAtLogin(enabled: Bool) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            NSLog("[Sia] Launch at Login update failed: %@", error.localizedDescription)
+        }
     }
 
     // MARK: - Native macOS Application Menu Bar (Sia, Settings ⌘,, Quit ⌘Q)

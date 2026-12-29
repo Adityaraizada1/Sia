@@ -88,6 +88,9 @@ struct AssistantHUDView: View {
     }
 
     private var orbLevel: Float {
+        if coordinator.isFollowUpListening {
+            return max(0.06, coordinator.voiceEngine.audioLevel)
+        }
         switch coordinator.phase {
         case .listening:
             return max(0.04, coordinator.voiceEngine.audioLevel)
@@ -408,9 +411,21 @@ struct AssistantHUDView: View {
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.88))
                         .lineLimit(1)
-                    Text(coordinator.synthesizer.isSpeaking ? "Speaking" : (entry.isStreaming ? "Responding…" : "Sia"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle((phaseAccents.first ?? .cyan).opacity(0.92))
+                    if coordinator.isFollowUpListening {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color(red: 0.28, green: 0.90, blue: 0.80))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(liveTranscriptText.isEmpty ? "Listening for follow-up…" : liveTranscriptText)
+                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(Color(red: 0.42, green: 0.92, blue: 1.0))
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text(coordinator.synthesizer.isSpeaking ? "Speaking" : (entry.isStreaming ? "Responding…" : "Sia"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle((phaseAccents.first ?? .cyan).opacity(0.92))
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -512,6 +527,84 @@ struct AssistantHUDView: View {
                 }
             }
             .frame(maxHeight: (entry.snapshot != nil || !entry.webResults.isEmpty) ? (showAllWebResults ? 360 : 280) : 165)
+
+            // Destructive Action Confirmation Strip (Confirm / Cancel)
+            if let confirmation = coordinator.pendingConfirmation {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(confirmation.title)
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text(confirmation.detail)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.66))
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Cancel") {
+                        coordinator.cancelPendingAction()
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                    .buttonStyle(.plain)
+
+                    Button(confirmation.confirmLabel) {
+                        coordinator.confirmPendingAction()
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color(red: 0.90, green: 0.28, blue: 0.28)))
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.orange.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(0.36), lineWidth: 0.7)
+                        )
+                )
+            }
+
+            // One-Click In-Place Replacement Bar (Selected-Text Writing Assistant)
+            if entry.canInsertIntoActiveApp && !entry.isStreaming {
+                HStack(spacing: 8) {
+                    Button(action: { coordinator.insertLatestReplyIntoActiveApp() }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.insert")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Replace Selection in Active App")
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.16, green: 0.66, blue: 0.98), Color(red: 0.24, green: 0.44, blue: 0.96)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+                }
+            }
 
             // Active Timers Live Strip
             if !coordinator.productivity.activeTimers.isEmpty {

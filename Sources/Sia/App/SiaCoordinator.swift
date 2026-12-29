@@ -19,6 +19,8 @@ final class SiaCoordinator: ObservableObject {
     @Published var showingCompactOnly: Bool = true
     @Published var isTypingMode: Bool = false
     @Published var globalHotkeyActive: Bool = false
+    @Published var pendingConfirmation: PendingConfirmation? = nil
+    @Published var isFollowUpListening: Bool = false
 
     let settings = SiaSettings.shared
     let permissions = PermissionsManager.shared
@@ -32,12 +34,21 @@ final class SiaCoordinator: ObservableObject {
     private var autoDismissTimer: Timer?
     private var listeningWatchdogTimer: Timer?
     private var pendingQuickDismissDelay: Double?
+    private var lastResponseSuppressedFollowUp: Bool = false
+    private var lastExternalApp: NSRunningApplication?
     private var isHUDHovered: Bool = false
     private var isHUDInputFocused: Bool = false
     private var currentTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
+    private let historyFileURL: URL
 
     private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let dir = appSupport.appendingPathComponent("Sia", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.historyFileURL = dir.appendingPathComponent("history.json")
+        loadHistory()
         wireCallbacks()
     }
 
@@ -119,37 +130,67 @@ final class SiaCoordinator: ObservableObject {
             self.handleWakeWordTriggered(remainder: remainder)
         }
 
+        voiceEngine.onBargeInDetected = { [weak self] remainder in
+            guard let self else { return }
+            self.handleVoiceBargeIn(remainder: remainder)
+        }
+
         voiceEngine.onActiveTranscriptFinished = { [weak self] transcript in
             guard let self else { return }
             self.listeningWatchdogTimer?.invalidate()
             self.listeningWatchdogTimer = nil
+            self.isFollowUpListening = false
             self.handleSubmittedQuery(transcript)
         }
 
         voiceEngine.onActiveListeningCancelled = { [weak self] in
             guard let self else { return }
-            SoundFX.shared.playEndListenChime()
+            let wasFollowUp = self.isFollowUpListening
+            self.isFollowUpListening = false
+            if !wasFollowUp {
+                SoundFX.shared.playEndListenChime()
+            }
             self.dismissHUD()
         }
 
         synthesizer.onFinishedSpeaking = { [weak self] in
             guard let self else { return }
-            // Restore any ducked video/system volume once Sia finishes speaking!
+            guard case .speaking = self.phase else { return }
+
+            // 1. If waiting for a destructive confirmation, immediately listen for "Yes" / "No"
+            if self.pendingConfirmation != nil,
+               self.permissions.microphoneGranted,
+               self.permissions.speechRecognitionGranted {
+                self.beginFollowUpWindow(timeout: 6.0)
+                return
+            }
+
+            // 2. Continuous Conversation Mode: open a brief hands-free follow-up window without needing "Sia" again!
+            let canFollowUp = self.settings.continuousConversation &&
+                !self.lastResponseSuppressedFollowUp &&
+                !self.showingCompactOnly &&
+                !self.isHUDInputFocused &&
+                self.permissions.microphoneGranted &&
+                self.permissions.speechRecognitionGranted
+
+            if canFollowUp {
+                self.beginFollowUpWindow(timeout: max(3.0, min(10.0, self.settings.followUpWindowSeconds)))
+                return
+            }
+
+            // 3. Normal finish: restore ducked video/system volume & schedule auto-dismiss
             AudioDuckingManager.shared.restoreVolume(animated: true)
-            if case .speaking = self.phase {
-                self.scheduleAutoDismiss(overrideDelay: self.pendingQuickDismissDelay)
-                // Resume wake-word standby promptly once TTS audio finishes
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
-                    guard let self, !self.synthesizer.isSpeaking else { return }
-                    if self.settings.wakeWordEnabled {
-                        if case .speaking = self.phase {
-                            self.voiceEngine.startWakeWordStandby()
-                        } else if case .idle = self.phase {
-                            self.voiceEngine.startWakeWordStandby()
-                        }
-                    } else {
-                        self.voiceEngine.stopAll()
+            self.scheduleAutoDismiss(overrideDelay: self.pendingQuickDismissDelay)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                guard let self, !self.synthesizer.isSpeaking else { return }
+                if self.settings.wakeWordEnabled {
+                    if case .speaking = self.phase {
+                        self.voiceEngine.startWakeWordStandby()
+                    } else if case .idle = self.phase {
+                        self.voiceEngine.startWakeWordStandby()
                     }
+                } else {
+                    self.voiceEngine.stopAll()
                 }
             }
         }
@@ -160,9 +201,20 @@ final class SiaCoordinator: ObservableObject {
         hotkeyMonitor.isHUDVisibleProvider = { [weak self] in
             self?.isHUDVisible ?? false
         }
+        hotkeyMonitor.globalQuickTypeEnabledProvider = { [weak self] in
+            self?.settings.globalQuickTypeEnabled ?? true
+        }
         hotkeyMonitor.onToggleListening = { [weak self] in
             guard let self else { return }
             self.handleOptionToggle()
+        }
+        hotkeyMonitor.onQuickTypeSummon = { [weak self] in
+            guard let self else { return }
+            if self.isHUDVisible && self.isTypingMode {
+                self.dismissHUD()
+            } else {
+                self.summonTypingMode()
+            }
         }
         hotkeyMonitor.onPushToTalkStart = { [weak self] in
             guard let self else { return }
@@ -207,10 +259,19 @@ final class SiaCoordinator: ObservableObject {
         }
     }
 
+    private func captureFrontmostExternalApp() {
+        if let ext = SelectedTextService.shared.frontmostExternalApp() {
+            lastExternalApp = ext
+        }
+    }
+
     private func handleWakeWordTriggered(remainder: String?) {
         cancelAllTimers()
         currentTask?.cancel()
         synthesizer.stop()
+        captureFrontmostExternalApp()
+        isFollowUpListening = false
+        pendingConfirmation = nil
 
         // Step 1: Smoothly duck any playing YouTube/video/system volume FIRST, then appear!
         if settings.autoDuckMedia {
@@ -226,6 +287,110 @@ final class SiaCoordinator: ObservableObject {
         presentHUD(expanded: false)
         if remainder == nil || remainder?.isEmpty == true {
             armListeningWatchdog(pushToTalk: false)
+        }
+    }
+
+    private func handleVoiceBargeIn(remainder: String?) {
+        cancelAllTimers()
+        currentTask?.cancel()
+        synthesizer.stop()
+        isFollowUpListening = false
+
+        if let remainder, !remainder.isEmpty {
+            handleSubmittedQuery(remainder)
+        } else {
+            // Interrupted speech ("Stop" / "Wait" / "Sia"): stop talking and listen for the next thought!
+            if settings.autoDuckMedia {
+                AudioDuckingManager.shared.duckForListening()
+            }
+            SoundFX.shared.playWakeChime()
+            isTypingMode = false
+            showingCompactOnly = true
+            activeUserPrompt = ""
+            phase = .listening
+            presentHUD(expanded: false)
+            voiceEngine.startActiveListening(pushToTalk: false)
+            armListeningWatchdog(pushToTalk: false)
+        }
+    }
+
+    private func beginFollowUpWindow(timeout: Double) {
+        cancelAllTimers()
+        isFollowUpListening = true
+        voiceEngine.startActiveListening(pushToTalk: false, customTimeout: timeout)
+    }
+
+    func confirmPendingAction() {
+        guard let confirmation = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        isFollowUpListening = false
+        voiceEngine.stopListeningForProcessing()
+        synthesizer.stop()
+
+        currentTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.brain.executeConfirmedAction(confirmation)
+            self.finishBrainResult(prompt: confirmation.confirmLabel, entryID: UUID(), result: result, startedStreamingSpeech: false)
+        }
+    }
+
+    func cancelPendingAction() {
+        guard pendingConfirmation != nil else { return }
+        pendingConfirmation = nil
+        isFollowUpListening = false
+        voiceEngine.stopListeningForProcessing()
+        synthesizer.stop()
+
+        let entry = ConversationEntry(
+            userPrompt: "Cancelled",
+            assistantReply: "Cancelled. Nothing was deleted.",
+            actionBadges: ["Cancelled"],
+            isCompactConfirmation: true,
+            quickDismissDelay: 1.4
+        )
+        latestEntry = entry
+        showingCompactOnly = true
+        pendingQuickDismissDelay = 1.4
+        lastResponseSuppressedFollowUp = true
+        phase = .speaking
+        presentHUD(expanded: false)
+        if settings.speakResponses {
+            synthesizer.speak(entry.assistantReply)
+        } else {
+            scheduleAutoDismiss(overrideDelay: 1.4)
+        }
+    }
+
+    func insertLatestReplyIntoActiveApp() {
+        guard let entry = latestEntry, let text = entry.replacementText ?? Optional(entry.assistantReply), !text.isEmpty else {
+            return
+        }
+        let target = lastExternalApp
+        dismissHUD()
+        Task {
+            _ = await SelectedTextService.shared.replaceSelection(with: text, in: target)
+        }
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        latestEntry = nil
+        saveHistory()
+    }
+
+    private func loadHistory() {
+        guard let data = try? Data(contentsOf: historyFileURL),
+              let decoded = try? JSONDecoder().decode([ConversationEntry].self, from: data) else {
+            history = []
+            return
+        }
+        history = Array(decoded.prefix(50))
+    }
+
+    private func saveHistory() {
+        let toSave = Array(history.prefix(50))
+        if let data = try? JSONEncoder().encode(toSave) {
+            try? data.write(to: historyFileURL, options: .atomic)
         }
     }
 
@@ -246,7 +411,8 @@ final class SiaCoordinator: ObservableObject {
         )
         latestEntry = entry
         history.insert(entry, at: 0)
-        if history.count > 25 { history.removeLast() }
+        if history.count > 50 { history.removeLast() }
+        saveHistory()
 
         isTypingMode = false
         showingCompactOnly = false
@@ -264,6 +430,9 @@ final class SiaCoordinator: ObservableObject {
         cancelAllTimers()
         currentTask?.cancel()
         synthesizer.stop()
+        captureFrontmostExternalApp()
+        isFollowUpListening = false
+        pendingConfirmation = nil
 
         permissions.refresh()
         if !permissions.microphoneGranted || !permissions.speechRecognitionGranted {
@@ -306,6 +475,9 @@ final class SiaCoordinator: ObservableObject {
         currentTask?.cancel()
         synthesizer.stop()
         voiceEngine.stopListeningForProcessing()
+        captureFrontmostExternalApp()
+        isFollowUpListening = false
+        pendingConfirmation = nil
 
         if settings.autoDuckMedia {
             AudioDuckingManager.shared.duckForListening()
@@ -362,6 +534,8 @@ final class SiaCoordinator: ObservableObject {
         isHUDHovered = false
         isHUDInputFocused = false
         isTypingMode = false
+        isFollowUpListening = false
+        pendingConfirmation = nil
         pendingQuickDismissDelay = nil
         phase = .idle
         showingCompactOnly = true
@@ -414,15 +588,31 @@ final class SiaCoordinator: ObservableObject {
         cancelAllTimers()
         currentTask?.cancel()
         voiceEngine.stopListeningForProcessing()
+        isFollowUpListening = false
+
+        // If awaiting a destructive confirmation, intercept spoken/typed Yes/No cleanly!
+        if pendingConfirmation != nil {
+            if SiaIntentParsers.isAffirmativeConfirmation(prompt) {
+                confirmPendingAction()
+                return
+            } else if SiaIntentParsers.isNegativeConfirmation(prompt) {
+                cancelPendingAction()
+                return
+            } else {
+                pendingConfirmation = nil
+            }
+        }
 
         activeUserPrompt = prompt
         isTypingMode = false
         showingCompactOnly = true
         pendingQuickDismissDelay = nil
+        lastResponseSuppressedFollowUp = false
         phase = .thinking(status: "Thinking")
         presentHUD(expanded: false)
 
         let entryID = UUID()
+        let capturedTargetApp = lastExternalApp
         var startedStreamingSpeech = false
 
         currentTask = Task { [weak self] in
@@ -430,6 +620,7 @@ final class SiaCoordinator: ObservableObject {
 
             let result = await self.brain.process(
                 userPrompt: prompt,
+                targetApp: capturedTargetApp,
                 onStatusUpdate: { status in
                     Task { @MainActor in
                         guard !Task.isCancelled else { return }
@@ -466,6 +657,7 @@ final class SiaCoordinator: ObservableObject {
                         startedStreamingSpeech = true
                         AudioDuckingManager.shared.prepareForSiaSpeech()
                         self.synthesizer.beginStreamingSpeech()
+                        self.voiceEngine.startBargeInMonitor()
                     }
                     self.synthesizer.enqueueSentence(sentence)
                 } : nil
@@ -476,49 +668,71 @@ final class SiaCoordinator: ObservableObject {
                 return
             }
 
-            let finalEntry = ConversationEntry(
-                id: entryID,
-                timestamp: Date(),
-                userPrompt: prompt,
-                assistantReply: result.reply,
-                toolsUsed: result.toolsUsed,
-                actionBadges: result.actionBadges,
-                snapshot: result.snapshot,
-                webResults: result.webResults,
-                webSearchURL: result.webSearchURL,
-                usedOfflineFallback: result.usedOfflineFallback,
-                isStreaming: false,
-                isCompactConfirmation: result.isCompactConfirmation,
-                quickDismissDelay: result.quickDismissDelay
+            self.finishBrainResult(
+                prompt: prompt,
+                entryID: entryID,
+                result: result,
+                startedStreamingSpeech: startedStreamingSpeech
             )
-            self.latestEntry = finalEntry
-            self.history.insert(finalEntry, at: 0)
-            if self.history.count > 25 {
-                self.history.removeLast()
+        }
+    }
+
+    private func finishBrainResult(
+        prompt: String,
+        entryID: UUID,
+        result: BrainResponse,
+        startedStreamingSpeech: Bool
+    ) {
+        let finalEntry = ConversationEntry(
+            id: entryID,
+            timestamp: Date(),
+            userPrompt: prompt,
+            assistantReply: result.reply,
+            toolsUsed: result.toolsUsed,
+            actionBadges: result.actionBadges,
+            snapshot: result.snapshot,
+            webResults: result.webResults,
+            webSearchURL: result.webSearchURL,
+            usedOfflineFallback: result.usedOfflineFallback,
+            isStreaming: false,
+            isCompactConfirmation: result.isCompactConfirmation,
+            quickDismissDelay: result.quickDismissDelay,
+            canInsertIntoActiveApp: result.canInsertIntoActiveApp,
+            replacementText: result.replacementText
+        )
+        self.latestEntry = finalEntry
+        self.pendingConfirmation = result.pendingConfirmation
+        self.lastResponseSuppressedFollowUp = result.suppressFollowUp || result.isCompactConfirmation
+        self.history.insert(finalEntry, at: 0)
+        if self.history.count > 50 {
+            self.history.removeLast()
+        }
+        self.saveHistory()
+
+        let hasRich = result.snapshot != nil || !result.webResults.isEmpty || result.pendingConfirmation != nil
+        let useCompactCaption = result.isCompactConfirmation && !hasRich
+        self.pendingQuickDismissDelay = result.quickDismissDelay
+        self.showingCompactOnly = useCompactCaption
+        self.phase = .speaking
+        self.presentHUD(expanded: !useCompactCaption, hasRichContent: hasRich)
+
+        if startedStreamingSpeech && result.alreadyStreamedSpeech {
+            self.synthesizer.finishStreamingSpeech()
+        } else if self.settings.speakResponses {
+            if startedStreamingSpeech { self.synthesizer.stop() }
+            AudioDuckingManager.shared.prepareForSiaSpeech()
+            self.synthesizer.speak(result.reply)
+            if !useCompactCaption {
+                self.voiceEngine.startBargeInMonitor()
             }
-
-            let hasRich = result.snapshot != nil || !result.webResults.isEmpty
-            let useCompactCaption = result.isCompactConfirmation && !hasRich
-            self.pendingQuickDismissDelay = result.quickDismissDelay
-            self.showingCompactOnly = useCompactCaption
-            self.phase = .speaking
-            self.presentHUD(expanded: !useCompactCaption, hasRichContent: hasRich)
-
-            if startedStreamingSpeech && result.alreadyStreamedSpeech {
-                self.synthesizer.finishStreamingSpeech()
-            } else if self.settings.speakResponses {
-                if startedStreamingSpeech { self.synthesizer.stop() }
-                AudioDuckingManager.shared.prepareForSiaSpeech()
-                self.synthesizer.speak(result.reply)
+        } else {
+            AudioDuckingManager.shared.restoreVolume(animated: true)
+            let delay = result.quickDismissDelay ?? (hasRich ? max(8.5, self.settings.autoDismissSeconds) : nil)
+            self.scheduleAutoDismiss(overrideDelay: delay)
+            if self.settings.wakeWordEnabled {
+                self.voiceEngine.startWakeWordStandby()
             } else {
-                AudioDuckingManager.shared.restoreVolume(animated: true)
-                let delay = result.quickDismissDelay ?? (hasRich ? max(8.5, self.settings.autoDismissSeconds) : nil)
-                self.scheduleAutoDismiss(overrideDelay: delay)
-                if self.settings.wakeWordEnabled {
-                    self.voiceEngine.startWakeWordStandby()
-                } else {
-                    self.voiceEngine.stopAll()
-                }
+                self.voiceEngine.stopAll()
             }
         }
     }

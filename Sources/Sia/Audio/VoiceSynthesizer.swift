@@ -66,14 +66,31 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
                 return
             }
 
-            let rootPaths = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Sia/voice-engine").path,
-                Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("voice-engine").path
-            ]
+            let fm = FileManager.default
+            let home = fm.homeDirectoryForCurrentUser
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? home.appendingPathComponent("Library/Application Support")
+
+            var rootPaths: [String] = []
+            let customPath = settings.customVoiceEnginePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !customPath.isEmpty {
+                rootPaths.append((customPath as NSString).expandingTildeInPath)
+            }
+            if let envPath = ProcessInfo.processInfo.environment["SIA_VOICE_ENGINE_DIR"], !envPath.isEmpty {
+                rootPaths.append((envPath as NSString).expandingTildeInPath)
+            }
+            if let resURL = Bundle.main.resourceURL {
+                rootPaths.append(resURL.appendingPathComponent("voice-engine").path)
+            }
+            rootPaths.append(appSupport.appendingPathComponent("Sia/voice-engine").path)
+            rootPaths.append(Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("voice-engine").path)
+            rootPaths.append(Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("voice-engine").path)
+            rootPaths.append(URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("voice-engine").path)
+            rootPaths.append(home.appendingPathComponent("Documents/Sia/voice-engine").path)
 
             guard let engineDir = rootPaths.first(where: {
-                FileManager.default.fileExists(atPath: "\($0)/.venv/bin/python") &&
-                FileManager.default.fileExists(atPath: "\($0)/models/kokoro-v1.0.onnx")
+                fm.fileExists(atPath: "\($0)/.venv/bin/python") &&
+                fm.fileExists(atPath: "\($0)/models/kokoro-v1.0.onnx")
             }) else {
                 neuralEngineReady = false
                 engineLabel = "System Voice"

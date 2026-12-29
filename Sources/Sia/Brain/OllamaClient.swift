@@ -33,17 +33,20 @@ struct OllamaChatMessage: Codable {
     let role: String // "system", "user", "assistant", "tool"
     let content: String
     let toolCalls: [OllamaToolCall]?
+    let images: [String]?
 
     enum CodingKeys: String, CodingKey {
         case role
         case content
         case toolCalls = "tool_calls"
+        case images
     }
 
-    init(role: String, content: String, toolCalls: [OllamaToolCall]? = nil) {
+    init(role: String, content: String, toolCalls: [OllamaToolCall]? = nil, images: [String]? = nil) {
         self.role = role
         self.content = content
         self.toolCalls = toolCalls
+        self.images = images
     }
 }
 
@@ -179,6 +182,25 @@ final class OllamaClient {
             }
         }
         return installed.first
+    }
+
+    /// Returns the best installed local multimodal vision model, if one is available in Ollama.
+    static func pickBestVisionModel(from installed: [String], preferred: String = "") -> String? {
+        if !preferred.isEmpty, installed.contains(preferred) {
+            return preferred
+        }
+        let visionSignals = [
+            "qwen3-vl", "qwen2.5vl", "qwen2.5-vl", "llama3.2-vision",
+            "gemma3", "minicpm-v", "llava", "moondream", "pixtral", "bakllava", "internvl"
+        ]
+        for sig in visionSignals {
+            if let match = installed.first(where: { $0.lowercased().contains(sig) }) {
+                // Skip tiny gemma3:1b which is text-only; gemma3:4b/12b/27b support vision
+                if sig == "gemma3", match.lowercased().contains(":1b") { continue }
+                return match
+            }
+        }
+        return nil
     }
 
     func chat(

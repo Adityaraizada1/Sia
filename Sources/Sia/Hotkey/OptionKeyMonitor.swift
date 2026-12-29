@@ -7,10 +7,12 @@ import CoreGraphics
 final class OptionKeyMonitor {
     var modeProvider: () -> OptionKeyTriggerMode = { .smart }
     var isHUDVisibleProvider: () -> Bool = { false }
+    var globalQuickTypeEnabledProvider: () -> Bool = { true }
 
     var onToggleListening: (() -> Void)?
     var onPushToTalkStart: (() -> Void)?
     var onPushToTalkEnd: (() -> Void)?
+    var onQuickTypeSummon: (() -> Void)?
     var onEscapePressed: (() -> Void)?
 
     private var eventTap: CFMachPort?
@@ -32,6 +34,7 @@ final class OptionKeyMonitor {
 
     private let leftOptionKeyCode: Int64 = 58
     private let rightOptionKeyCode: Int64 = 61
+    private let spaceKeyCode: Int64 = 49
     private let escapeKeyCode: Int64 = 53
 
     var isRunningGlobalTap: Bool {
@@ -115,6 +118,21 @@ final class OptionKeyMonitor {
                     self?.onEscapePressed?()
                 }
             }
+            // Global ⌥ + Space triggers Spotlight-style Quick Type bar from anywhere on macOS!
+            if keyCode == spaceKeyCode && isOptionDown && globalQuickTypeEnabledProvider() {
+                let flags = event.flags
+                let otherMods = flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskShift)
+                if !otherMods {
+                    otherKeyPressedDuringOption = true
+                    holdWorkItem?.cancel()
+                    holdWorkItem = nil
+                    isPushToTalkActive = false
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onQuickTypeSummon?()
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+            }
             if isOptionDown {
                 cancelCurrentOptionGesture()
             }
@@ -144,6 +162,17 @@ final class OptionKeyMonitor {
         if event.type == .keyDown {
             if Int64(event.keyCode) == escapeKeyCode && isHUDVisibleProvider() {
                 onEscapePressed?()
+            }
+            if Int64(event.keyCode) == spaceKeyCode && isOptionDown && globalQuickTypeEnabledProvider() {
+                let otherMods = !event.modifierFlags.intersection([.command, .control, .shift]).isEmpty
+                if !otherMods {
+                    otherKeyPressedDuringOption = true
+                    holdWorkItem?.cancel()
+                    holdWorkItem = nil
+                    isPushToTalkActive = false
+                    onQuickTypeSummon?()
+                    return
+                }
             }
             if isOptionDown {
                 cancelCurrentOptionGesture()

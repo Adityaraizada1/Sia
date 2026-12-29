@@ -12,6 +12,10 @@ struct BrainResponse {
     let alreadyStreamedSpeech: Bool
     let isCompactConfirmation: Bool
     let quickDismissDelay: Double?
+    let pendingConfirmation: PendingConfirmation?
+    let canInsertIntoActiveApp: Bool
+    let replacementText: String?
+    let suppressFollowUp: Bool
 
     init(
         reply: String,
@@ -23,7 +27,11 @@ struct BrainResponse {
         usedOfflineFallback: Bool = false,
         alreadyStreamedSpeech: Bool = false,
         isCompactConfirmation: Bool = false,
-        quickDismissDelay: Double? = nil
+        quickDismissDelay: Double? = nil,
+        pendingConfirmation: PendingConfirmation? = nil,
+        canInsertIntoActiveApp: Bool = false,
+        replacementText: String? = nil,
+        suppressFollowUp: Bool = false
     ) {
         self.reply = reply
         self.toolsUsed = toolsUsed
@@ -35,6 +43,10 @@ struct BrainResponse {
         self.alreadyStreamedSpeech = alreadyStreamedSpeech
         self.isCompactConfirmation = isCompactConfirmation
         self.quickDismissDelay = quickDismissDelay
+        self.pendingConfirmation = pendingConfirmation
+        self.canInsertIntoActiveApp = canInsertIntoActiveApp
+        self.replacementText = replacementText
+        self.suppressFollowUp = suppressFollowUp
     }
 }
 
@@ -267,10 +279,28 @@ final class SiaBrain: ObservableObject {
         history.removeAll()
     }
 
-    // MARK: - Main Query Pipeline (Action-First + Live Web Search + Streaming AI!)
+    // MARK: - Main Query Pipeline (Action-First + Live Web Search + Vision + Selected Text + Streaming AI!)
+
+    func executeConfirmedAction(_ confirmation: PendingConfirmation) async -> BrainResponse {
+        switch confirmation.actionID {
+        case "empty_trash":
+            let res = inspector.controlWindowOrSystem(action: "empty_trash")
+            return BrainResponse(
+                reply: res,
+                toolsUsed: ["system_control"],
+                actionBadges: ["Trash Emptied"],
+                isCompactConfirmation: true,
+                quickDismissDelay: 1.5,
+                suppressFollowUp: true
+            )
+        default:
+            return BrainResponse(reply: "Done.", suppressFollowUp: true)
+        }
+    }
 
     func process(
         userPrompt: String,
+        targetApp: NSRunningApplication? = nil,
         onStatusUpdate: @escaping (String) -> Void,
         onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)? = nil,
         onCompleteSentence: ((String) -> Void)? = nil
@@ -290,6 +320,33 @@ final class SiaBrain: ObservableObject {
         // STEP 2: Single Deterministic Mac Action Router (Instant, 100% reliable, anti-hijack guarded!)
         if let directAction = await tryDeterministicMacAction(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
             return directAction
+        }
+
+        // STEP 2.5: Native Apple Ecosystem (Calendar, Apple Reminders, Apple Notes)
+        if let ecoResp = await handleAppleEcosystemIfMatched(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+            return ecoResp
+        }
+
+        // STEP 2.75: Screen-Aware Vision ("Look at my screen", "What error is on my screen?", "Summarize this page")
+        if SiaIntentParsers.looksLikeScreenVisionQuery(userPrompt) {
+            return await handleScreenVisionQuery(
+                userPrompt: userPrompt,
+                targetApp: targetApp,
+                onStatusUpdate: onStatusUpdate,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            )
+        }
+
+        // STEP 2.9: Selected-Text & In-Place Writing Assistant ("Rewrite this professionally", "Fix grammar in what I selected")
+        if SiaIntentParsers.looksLikeSelectedTextQuery(userPrompt) {
+            return await handleSelectedTextQuery(
+                userPrompt: userPrompt,
+                targetApp: targetApp,
+                onStatusUpdate: onStatusUpdate,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            )
         }
 
         // STEP 3: Explicit Web Search Request ("search on web ...", "google ...", "look up ...")
@@ -853,15 +910,25 @@ final class SiaBrain: ObservableObject {
             }
             if lower.contains("lock screen") || lower.contains("lock my mac") || lower.contains("lock my laptop") {
                 let res = inspector.controlWindowOrSystem(action: "lock_screen")
-                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Screen Locked"])
+                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Screen Locked"], isCompactConfirmation: true, quickDismissDelay: 1.0, suppressFollowUp: true)
             }
             if lower.contains("sleep display") || lower.contains("turn off screen") || lower.contains("turn off the screen") {
                 let res = inspector.controlWindowOrSystem(action: "sleep_display")
-                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Display Sleep"])
+                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Display Sleep"], isCompactConfirmation: true, quickDismissDelay: 1.0, suppressFollowUp: true)
             }
             if lower.contains("empty trash") || lower.contains("empty the trash") || lower.contains("clear trash") {
-                let res = inspector.controlWindowOrSystem(action: "empty_trash")
-                return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Trash Emptied"])
+                let confirm = PendingConfirmation(
+                    actionID: "empty_trash",
+                    title: "Empty Trash?",
+                    detail: "This permanently deletes all items currently in your macOS Trash.",
+                    confirmLabel: "Empty Trash"
+                )
+                return BrainResponse(
+                    reply: "Are you sure you want to permanently empty your Trash? Say yes to confirm, or cancel.",
+                    toolsUsed: ["system_control"],
+                    actionBadges: ["Confirmation Needed"],
+                    pendingConfirmation: confirm
+                )
             }
         }
 
@@ -1158,54 +1225,290 @@ final class SiaBrain: ObservableObject {
     }
 
     private func parseTimerDurationAndLabel(from prompt: String) -> (seconds: TimeInterval, label: String)? {
-        let lower = prompt.lowercased()
-            .replacingOccurrences(of: "half an hour", with: "30 minutes")
-            .replacingOccurrences(of: "half hour", with: "30 minutes")
-            .replacingOccurrences(of: "a minute", with: "1 minute")
-            .replacingOccurrences(of: "an hour", with: "1 hour")
+        SiaIntentParsers.parseTimerDurationAndLabel(from: prompt)
+    }
 
-        let unitPattern = #"(\d+(?:\.\d+)?)\s*(hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)"#
-        guard let regex = try? NSRegularExpression(pattern: unitPattern) else { return nil }
-        let matches = regex.matches(in: lower, range: NSRange(lower.startIndex..., in: lower))
-        guard !matches.isEmpty else { return nil }
+    // MARK: - Tier 1: Apple Ecosystem (Calendar, Reminders, Notes)
 
-        var totalSeconds: TimeInterval = 0
-        for m in matches {
-            guard let numRange = Range(m.range(at: 1), in: lower),
-                  let unitRange = Range(m.range(at: 2), in: lower),
-                  let val = Double(lower[numRange]) else { continue }
-            let unit = String(lower[unitRange])
-            if unit.hasPrefix("h") {
-                totalSeconds += val * 3600
-            } else if unit.hasPrefix("m") {
-                totalSeconds += val * 60
-            } else {
-                totalSeconds += val
-            }
+    private func handleAppleEcosystemIfMatched(
+        prompt: String,
+        onStatusUpdate: @escaping (String) -> Void
+    ) async -> BrainResponse? {
+        guard let intent = SiaIntentParsers.parseAppleEcosystemIntent(from: prompt) else {
+            return nil
         }
 
-        guard totalSeconds >= 1 else { return nil }
+        let eco = AppleEcosystemService.shared
+        switch intent {
+        case .readCalendar(let range):
+            onStatusUpdate("Checking Calendar")
+            let reply = await eco.fetchCalendarSummary(range: range)
+            appendToHistory(user: prompt, assistant: reply)
+            return BrainResponse(reply: reply, toolsUsed: ["apple_calendar"], actionBadges: ["Calendar"])
 
-        // Extract optional reminder label ("remind me in 5 minutes to stretch" / "set a 10 minute coffee timer")
-        var label = "Timer"
-        let labelPatterns = [
-            #"(?i)\bto\s+(.+)$"#,
-            #"(?i)\bfor\s+(?!\d)(.+?)(?:\s+timer)?$"#,
-            #"(?i)\bcalled\s+(.+)$"#
+        case .createCalendarEvent(let title, let startDate, let durationMinutes):
+            onStatusUpdate("Scheduling event")
+            let reply = await eco.createCalendarEvent(title: title, startDate: startDate, durationMinutes: durationMinutes)
+            appendToHistory(user: prompt, assistant: reply)
+            return BrainResponse(reply: reply, toolsUsed: ["apple_calendar"], actionBadges: ["Calendar Event"])
+
+        case .readReminders(let dueTodayOnly):
+            onStatusUpdate("Checking Reminders")
+            let reply = await eco.fetchRemindersSummary(dueTodayOnly: dueTodayOnly)
+            appendToHistory(user: prompt, assistant: reply)
+            return BrainResponse(reply: reply, toolsUsed: ["apple_reminders"], actionBadges: ["Reminders"])
+
+        case .createReminder(let title, let dueDate):
+            onStatusUpdate("Saving Reminder")
+            let reply = await eco.createReminder(title: title, dueDate: dueDate)
+            appendToHistory(user: prompt, assistant: reply)
+            return BrainResponse(reply: reply, toolsUsed: ["apple_reminders"], actionBadges: ["Reminder Saved"])
+
+        case .completeReminder(let query):
+            onStatusUpdate("Updating Reminder")
+            let reply = await eco.completeReminder(matching: query)
+            appendToHistory(user: prompt, assistant: reply)
+            return BrainResponse(reply: reply, toolsUsed: ["apple_reminders"], actionBadges: ["Reminder Done"])
+
+        case .saveToAppleNotes(let text):
+            onStatusUpdate("Saving to Apple Notes")
+            let ok = await Task.detached(priority: .userInitiated) {
+                AppleEcosystemService.appendToAppleNotes(text: text)
+            }.value
+            let reply = ok
+                ? "Saved to Apple Notes under Sia Notes: \(text)."
+                : "I couldn't access Apple Notes. Check Automation permission in Settings."
+            return BrainResponse(reply: reply, toolsUsed: ["apple_notes"], actionBadges: [ok ? "Apple Notes" : "Permission Needed"])
+        }
+    }
+
+    // MARK: - Tier 1: Screen-Aware Vision (Local VLM + Apple Vision OCR Fallback)
+
+    private func handleScreenVisionQuery(
+        userPrompt: String,
+        targetApp: NSRunningApplication?,
+        onStatusUpdate: @escaping (String) -> Void,
+        onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)?,
+        onCompleteSentence: ((String) -> Void)?
+    ) async -> BrainResponse {
+        onStatusUpdate("Looking at your screen")
+        let fullScreen = SiaIntentParsers.wantsFullScreenCapture(userPrompt)
+        let ctx = await ScreenVisionService.shared.captureActiveScreen(targetApp: targetApp, fullScreen: fullScreen)
+
+        if ctx.permissionDenied {
+            return BrainResponse(
+                reply: "Please allow Screen Recording for Sia in Settings so I can see and read your screen locally.",
+                toolsUsed: ["screen_vision"],
+                actionBadges: ["Screen Permission Needed"]
+            )
+        }
+
+        // Fast-path: pure OCR text extraction & copy
+        if SiaIntentParsers.wantsScreenOCRCopyOnly(userPrompt) {
+            guard !ctx.ocrText.isEmpty else {
+                return BrainResponse(reply: "I looked at \(ctx.appName), but couldn't detect any readable text on screen.", toolsUsed: ["screen_vision"], actionBadges: ["Screen OCR"])
+            }
+            inspector.setClipboardText(ctx.ocrText)
+            let preview = String(ctx.ocrText.prefix(240)).replacingOccurrences(of: "\n", with: " ")
+            return BrainResponse(
+                reply: "Extracted text from \(ctx.appName) and copied it to your clipboard. It starts with: \(preview)",
+                toolsUsed: ["screen_vision"],
+                actionBadges: ["Screen OCR", "Copied Text"]
+            )
+        }
+
+        if !ollamaOnline || activeModelName.isEmpty {
+            await refreshOllamaStatus()
+        }
+
+        guard ollamaOnline, !installedModels.isEmpty else {
+            if !ctx.ocrText.isEmpty {
+                let preview = String(ctx.ocrText.prefix(320)).replacingOccurrences(of: "\n", with: " ")
+                return BrainResponse(
+                    reply: "Looking at \(ctx.appName), I see: \(preview)",
+                    toolsUsed: ["screen_vision"],
+                    actionBadges: ["Vision OCR"],
+                    usedOfflineFallback: true
+                )
+            }
+            return BrainResponse(
+                reply: "I captured your screen, but Ollama is offline. Start Ollama with a local model so I can analyze what's on your screen.",
+                toolsUsed: ["screen_vision"],
+                actionBadges: ["Screen Vision"],
+                usedOfflineFallback: true
+            )
+        }
+
+        let visionModel = OllamaClient.pickBestVisionModel(from: installedModels, preferred: settings.visionModelOverride)
+        let chosenModel = visionModel ?? (OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName)
+        let usingMultimodal = (visionModel != nil && ctx.jpegBase64 != nil)
+
+        var badges = [usingMultimodal ? "Vision · \(chosenModel)" : "Screen OCR · \(ctx.appName)"]
+        if !ctx.windowTitle.isEmpty {
+            badges.append(String(ctx.windowTitle.prefix(28)))
+        }
+
+        onStatusUpdate(usingMultimodal ? "Analyzing screen" : "Reading screen text")
+
+        let ocrSection = ctx.ocrText.isEmpty
+            ? "(No OCR text detected)"
+            : "Extracted on-screen text (Apple Vision OCR):\n\"\"\"\n\(ctx.ocrText)\n\"\"\""
+
+        let visionUserContent = """
+        User request about their Mac screen: \(userPrompt)
+        Active App: \(ctx.appName)\(ctx.windowTitle.isEmpty ? "" : " — Window: \(ctx.windowTitle)")
+
+        \(ocrSection)
+
+        Answer the user's question directly, concisely, and accurately based on what is on their screen.
+        """
+
+        let userMsg = OllamaChatMessage(
+            role: "user",
+            content: visionUserContent,
+            images: usingMultimodal ? [ctx.jpegBase64!] : nil
+        )
+        let messages = [
+            OllamaChatMessage(role: "system", content: buildSystemPrompt()),
+            userMsg
         ]
-        for pat in labelPatterns {
-            if let lRegex = try? NSRegularExpression(pattern: pat),
-               let m = lRegex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
-               let r = Range(m.range(at: 1), in: prompt) {
-                let candidate = String(prompt[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-                if !candidate.isEmpty && candidate.lowercased() != "timer" && candidate.range(of: #"^\d"#, options: .regularExpression) == nil {
-                    label = candidate
-                    break
+
+        if let streamed = await streamOllamaReply(
+            model: chosenModel,
+            messages: messages,
+            temperature: 0.2,
+            actionBadges: badges,
+            snapshot: nil,
+            webResults: [],
+            webSearchURL: nil,
+            onPartialReply: onPartialReply,
+            onCompleteSentence: onCompleteSentence
+        ) {
+            appendToHistory(user: userPrompt, assistant: streamed)
+            return BrainResponse(
+                reply: streamed,
+                toolsUsed: ["screen_vision"],
+                actionBadges: badges,
+                alreadyStreamedSpeech: onCompleteSentence != nil
+            )
+        }
+
+        if !ctx.ocrText.isEmpty {
+            let preview = String(ctx.ocrText.prefix(280)).replacingOccurrences(of: "\n", with: " ")
+            return BrainResponse(reply: "On \(ctx.appName), I read: \(preview)", toolsUsed: ["screen_vision"], actionBadges: ["Screen OCR"], usedOfflineFallback: true)
+        }
+        return BrainResponse(reply: "I had trouble analyzing your screen with Ollama right now.", toolsUsed: ["screen_vision"], usedOfflineFallback: true)
+    }
+
+    // MARK: - Tier 1: Selected-Text & In-Place Writing Assistant
+
+    private func handleSelectedTextQuery(
+        userPrompt: String,
+        targetApp: NSRunningApplication?,
+        onStatusUpdate: @escaping (String) -> Void,
+        onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)?,
+        onCompleteSentence: ((String) -> Void)?
+    ) async -> BrainResponse {
+        onStatusUpdate("Reading selection")
+        let selectedCtx = await SelectedTextService.shared.captureSelectedText(from: targetApp)
+        let capturedText: String
+        let sourceLabel: String
+        let fromSelection: Bool
+
+        if let selectedCtx, !selectedCtx.text.isEmpty {
+            capturedText = String(selectedCtx.text.prefix(4000))
+            sourceLabel = "Selected · \(selectedCtx.sourceAppName)"
+            fromSelection = true
+        } else if let clip = inspector.getClipboardText() {
+            capturedText = String(clip.prefix(4000))
+            sourceLabel = "Clipboard Fallback"
+            fromSelection = false
+        } else {
+            return BrainResponse(
+                reply: "I didn't detect any highlighted text in your active app. Highlight some text first, or copy it to your clipboard and ask again.",
+                toolsUsed: ["selected_text"],
+                actionBadges: ["No Selection"]
+            )
+        }
+
+        if !ollamaOnline || activeModelName.isEmpty {
+            await refreshOllamaStatus()
+        }
+        guard ollamaOnline, !activeModelName.isEmpty else {
+            return BrainResponse(
+                reply: "I captured your selected text, but Ollama isn't running. Start Ollama to rewrite, translate, or summarize selected text locally.",
+                toolsUsed: ["selected_text"],
+                actionBadges: [sourceLabel],
+                usedOfflineFallback: true
+            )
+        }
+
+        let lower = userPrompt.lowercased()
+        let isTransformRequest = lower.contains("rewrite") || lower.contains("rephrase") || lower.contains("fix") ||
+            lower.contains("grammar") || lower.contains("polish") || lower.contains("shorten") ||
+            lower.contains("make this") || lower.contains("translate") || lower.contains("proofread") ||
+            lower.contains("reply") || lower.contains("respond") || lower.contains("simplify")
+        let autoReplace = fromSelection && SiaIntentParsers.wantsInPlaceReplacement(userPrompt)
+
+        let instructionSuffix = isTransformRequest
+            ? "Return ONLY the finished rewritten or translated text cleanly with no preamble, quotes, or commentary so it can be inserted directly."
+            : "Respond concisely and clearly in 1 to 3 sentences."
+
+        let promptWithSelection = """
+        User request: \(userPrompt)
+
+        Highlighted text from \(selectedCtx?.sourceAppName ?? "Active App"):
+        \"\"\"
+        \(capturedText)
+        \"\"\"
+
+        \(instructionSuffix)
+        """
+
+        let model = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName
+        activeModelName = model
+        var badges = [sourceLabel]
+        onStatusUpdate("Writing")
+
+        let messages = [
+            OllamaChatMessage(role: "system", content: buildSystemPrompt()),
+            OllamaChatMessage(role: "user", content: promptWithSelection)
+        ]
+
+        if let streamed = await streamOllamaReply(
+            model: model,
+            messages: messages,
+            temperature: 0.25,
+            actionBadges: badges,
+            snapshot: nil,
+            webResults: [],
+            webSearchURL: nil,
+            onPartialReply: onPartialReply,
+            onCompleteSentence: autoReplace ? nil : onCompleteSentence
+        ) {
+            if autoReplace {
+                let replaced = await SelectedTextService.shared.replaceSelection(with: streamed, in: targetApp ?? selectedCtx?.sourceApp)
+                if replaced {
+                    badges.append("Replaced In Place")
                 }
             }
+            if lower.contains("copy it") {
+                inspector.setClipboardText(streamed)
+                badges.append("Copied")
+            }
+            appendToHistory(user: userPrompt, assistant: streamed)
+            return BrainResponse(
+                reply: autoReplace ? "Replaced your selected text." : streamed,
+                toolsUsed: ["selected_text"],
+                actionBadges: badges,
+                alreadyStreamedSpeech: !autoReplace && onCompleteSentence != nil,
+                canInsertIntoActiveApp: fromSelection && isTransformRequest && !autoReplace,
+                replacementText: streamed,
+                suppressFollowUp: autoReplace
+            )
         }
 
-        return (totalSeconds, label)
+        return BrainResponse(reply: "Ollama wasn't available to process your selected text just now.", toolsUsed: ["selected_text"], usedOfflineFallback: true)
     }
 
     // MARK: - Tool Dispatcher (For 7B+ Ollama Tool Calling)
@@ -1298,15 +1601,7 @@ final class SiaBrain: ObservableObject {
     private enum EntityKind { case folder, file }
 
     private func stripConversationalLeadIn(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        let leadInRegex = #"(?i)^(?:hey\s+sia|hi\s+sia|ok\s+sia|okay\s+sia|sia|please|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|go\s+ahead\s+and|just|help\s+me)\b[\s,]*"#
-        for _ in 0..<4 {
-            let next = s.replacingOccurrences(of: leadInRegex, with: "", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
-            if next == s { break }
-            s = next
-        }
-        return s
+        SiaIntentParsers.stripConversationalLeadIn(raw)
     }
 
     private func extractAppTarget(from stripped: String, verbs: [String]) -> String? {

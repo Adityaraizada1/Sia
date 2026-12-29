@@ -1,0 +1,146 @@
+import XCTest
+@testable import Sia
+
+final class SiaCoreTests: XCTestCase {
+
+    // MARK: - SafeMathEvaluator Tests
+
+    func testSafeMathEvaluatorPrecedenceAndParentheses() {
+        XCTAssertEqual(SafeMathEvaluator.evaluate("2 + 3 * 4"), 14)
+        XCTAssertEqual(SafeMathEvaluator.evaluate("(2 + 3) * 4"), 20)
+        XCTAssertEqual(SafeMathEvaluator.evaluate("2 ^ 3 ^ 2"), 512) // right-associative power
+        XCTAssertEqual(SafeMathEvaluator.evaluate("-10 + 25.5"), 15.5)
+        XCTAssertEqual(SafeMathEvaluator.evaluate("1200 / 15"), 80)
+    }
+
+    func testSafeMathEvaluatorRejectsInvalidOrDivideByZero() {
+        XCTAssertNil(SafeMathEvaluator.evaluate("10 / 0"))
+        XCTAssertNil(SafeMathEvaluator.evaluate("(2 + 3"))
+        XCTAssertNil(SafeMathEvaluator.evaluate("2 + * 3"))
+        XCTAssertNil(SafeMathEvaluator.evaluate(""))
+    }
+
+    // MARK: - Wake-Phrase Boundary Safety Tests
+
+    func testWakePhraseWordBoundarySafety() {
+        let variants = ["hey sia", "sia"]
+
+        // Substrings inside real words must NEVER false-trigger
+        XCTAssertNil(SiaIntentParsers.matchWakePhrase(in: "I traveled across Asia last summer", variants: variants))
+        XCTAssertNil(SiaIntentParsers.matchWakePhrase(in: "He suffered from amnesia and fantasia", variants: variants))
+
+        // Direct wake & one-shot command MUST trigger cleanly
+        let direct = SiaIntentParsers.matchWakePhrase(in: "Sia", variants: variants)
+        XCTAssertEqual(direct?.remainder, "")
+
+        let oneShot = SiaIntentParsers.matchWakePhrase(in: "Hey Sia, open Spotify and play jazz", variants: variants)
+        XCTAssertEqual(oneShot?.remainder, "open spotify and play jazz")
+    }
+
+    // MARK: - Timer Parser Tests
+
+    func testTimerDurationAndLabelParsing() {
+        let t1 = SiaIntentParsers.parseTimerDurationAndLabel(from: "Set a timer for 5 minutes")
+        XCTAssertEqual(t1?.seconds, 300)
+        XCTAssertEqual(t1?.label, "Timer")
+
+        let t2 = SiaIntentParsers.parseTimerDurationAndLabel(from: "Remind me in 1 hour 30 minutes to stretch")
+        XCTAssertEqual(t2?.seconds, 5400)
+        XCTAssertEqual(t2?.label, "stretch")
+
+        let t3 = SiaIntentParsers.parseTimerDurationAndLabel(from: "Set a half an hour timer called Deep Work")
+        XCTAssertEqual(t3?.seconds, 1800)
+        XCTAssertEqual(t3?.label, "Deep Work")
+    }
+
+    // MARK: - Screen Vision Classifier Tests
+
+    func testScreenVisionClassifier() {
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Hey Sia, look at my screen and explain this error"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Summarize this page"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeScreenVisionQuery("Extract text from my screen"))
+        XCTAssertTrue(SiaIntentParsers.wantsScreenOCRCopyOnly("Copy text from my screen"))
+
+        // Explicit screenshot capture must NOT be hijacked by Vision Q&A
+        XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Take a screenshot"))
+        XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Capture my screen"))
+    }
+
+    // MARK: - Selected-Text Assistant Tests
+
+    func testSelectedTextClassifier() {
+        XCTAssertTrue(SiaIntentParsers.looksLikeSelectedTextQuery("Rewrite this more professionally"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeSelectedTextQuery("Fix grammar in what I selected"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeSelectedTextQuery("Translate this paragraph to Spanish"))
+        XCTAssertTrue(SiaIntentParsers.wantsInPlaceReplacement("Fix grammar in what I selected and replace it"))
+
+        // Clipboard commands stay on clipboard path
+        XCTAssertFalse(SiaIntentParsers.looksLikeSelectedTextQuery("Summarize what I copied to my clipboard"))
+    }
+
+    // MARK: - Apple Ecosystem Intent Parser Tests
+
+    func testAppleCalendarAndRemindersIntents() {
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "What's on my calendar today?"),
+            .readCalendar(.today)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "What is my schedule tomorrow?"),
+            .readCalendar(.tomorrow)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "What's my next meeting?"),
+            .readCalendar(.nextEvent)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Show my Apple Reminders"),
+            .readReminders(dueTodayOnly: false)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Add buy coffee beans to my reminders"),
+            .createReminder(title: "buy coffee beans", dueDate: nil)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Save to Apple Notes call Alex about the release"),
+            .saveToAppleNotes(text: "call Alex about the release")
+        )
+
+        // Relative countdown ("remind me in 10 minutes") must stay with Sia's instant countdown timers
+        XCTAssertNil(SiaIntentParsers.parseAppleEcosystemIntent(from: "Remind me in 10 minutes to take a break"))
+
+        // Creating a dated calendar event
+        if case .createCalendarEvent(let title, _, let duration) =
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Schedule a meeting called Design Review tomorrow at 3 PM for 45 minutes") {
+            XCTAssertEqual(title, "Design Review")
+            XCTAssertEqual(duration, 45)
+        } else {
+            XCTFail("Expected createCalendarEvent intent")
+        }
+    }
+
+    // MARK: - Confirmation & Vision Model Selection Tests
+
+    func testDestructiveConfirmations() {
+        XCTAssertTrue(SiaIntentParsers.isAffirmativeConfirmation("Yes, go ahead"))
+        XCTAssertTrue(SiaIntentParsers.isAffirmativeConfirmation("confirm"))
+        XCTAssertTrue(SiaIntentParsers.isNegativeConfirmation("No, cancel"))
+        XCTAssertFalse(SiaIntentParsers.isAffirmativeConfirmation("Open Safari"))
+    }
+
+    func testVisionModelPicker() {
+        XCTAssertNil(OllamaClient.pickBestVisionModel(from: ["qwen2.5:1.5b", "gemma3:1b", "llama3.2:3b"]))
+        XCTAssertEqual(
+            OllamaClient.pickBestVisionModel(from: ["qwen2.5:7b", "qwen2.5vl:7b", "gemma3:4b"]),
+            "qwen2.5vl:7b"
+        )
+        XCTAssertEqual(
+            OllamaClient.pickBestVisionModel(from: ["qwen2.5:7b", "gemma3:4b"]),
+            "gemma3:4b"
+        )
+        XCTAssertEqual(
+            OllamaClient.pickBestVisionModel(from: ["qwen2.5:7b", "llava:latest"], preferred: "llava:latest"),
+            "llava:latest"
+        )
+    }
+}

@@ -43,6 +43,7 @@ final class AudioVoiceEngine: ObservableObject {
     enum EngineMode: Equatable {
         case stopped
         case wakeWordStandby
+        case bargeInMonitor
         case activeListening(pushToTalk: Bool)
     }
 
@@ -56,8 +57,12 @@ final class AudioVoiceEngine: ObservableObject {
     @Published private(set) var lastHeardStandbySnippet: String = ""
 
     var onWakeWordDetected: ((String?) -> Void)?
+    var onBargeInDetected: ((String?) -> Void)?
     var onActiveTranscriptFinished: ((String) -> Void)?
     var onActiveListeningCancelled: (() -> Void)?
+
+    /// True when Apple's hardware Acoustic Echo Cancellation (VoiceProcessingIO) is active on built-in mic+speakers.
+    var isHardwareAECActive: Bool { voiceProcessingActive }
 
     private var audioEngine = AVAudioEngine()
     private var silentOutputSource: AVAudioSourceNode?
@@ -193,7 +198,7 @@ final class AudioVoiceEngine: ObservableObject {
         startRecognitionSession(forStandby: true)
     }
 
-    func startActiveListening(pushToTalk: Bool = false, initialRemainder: String? = nil) {
+    func startActiveListening(pushToTalk: Bool = false, initialRemainder: String? = nil, customTimeout: Double? = nil) {
         guard PermissionsManager.shared.microphoneGranted,
               PermissionsManager.shared.speechRecognitionGranted else {
             micStatusMessage = "Grant Microphone & Speech access"
@@ -219,8 +224,28 @@ final class AudioVoiceEngine: ObservableObject {
         startRecognitionSession(forStandby: false)
 
         if !pushToTalk {
-            scheduleNoSpeechTimeout()
+            scheduleNoSpeechTimeout(customDuration: customTimeout)
         }
+    }
+
+    /// Lightweight barge-in listener while Sia is speaking (only enabled when Hardware AEC is active
+    /// so Sia's own TTS voice is subtracted out and won't self-interrupt).
+    func startBargeInMonitor() {
+        guard settings.voiceBargeInEnabled,
+              PermissionsManager.shared.microphoneGranted,
+              PermissionsManager.shared.speechRecognitionGranted,
+              CoreAudioVolume.isUsingBuiltInSpeakersAndMic() else {
+            return
+        }
+        if speechRecognizer == nil || speechRecognizer?.isAvailable == false {
+            speechRecognizer = Self.selectBestEnglishRecognizer()
+            activeLocaleIdentifier = speechRecognizer?.locale.identifier ?? "en-US"
+        }
+        teardownRecognitionOnly()
+        mode = .bargeInMonitor
+        liveTranscript = ""
+        hasDetectedSpeech = false
+        startRecognitionSession(forStandby: true)
     }
 
     func finishPushToTalkAndSubmit() {
@@ -339,7 +364,7 @@ final class AudioVoiceEngine: ObservableObject {
                     for i in 0..<min(self.spectrumBands.count, bands.count) {
                         self.spectrumBands[i] = self.spectrumBands[i] * 0.46 + bands[i] * 0.54
                     }
-                case .wakeWordStandby:
+                case .wakeWordStandby, .bargeInMonitor:
                     self.lastStandbyRMS = rms
                     if rms > 0.04 {
                         self.lastStandbyVoiceActivity = Date()
@@ -532,6 +557,9 @@ final class AudioVoiceEngine: ObservableObject {
         case .wakeWordStandby:
             stopAudioEngineCompletely()
             startWakeWordStandby()
+        case .bargeInMonitor:
+            stopAudioEngineCompletely()
+            startBargeInMonitor()
         case .activeListening(let ptt):
             stopAudioEngineCompletely()
             startActiveListening(pushToTalk: ptt)
@@ -586,6 +614,31 @@ final class AudioVoiceEngine: ObservableObject {
                         return
                     }
                 }
+            }
+
+        case .bargeInMonitor:
+            let bestText = result.bestTranscription.formattedString
+            let norm = SiaIntentParsers.normalizeForWake(bestText)
+            guard !norm.isEmpty else { return }
+
+            let stopKeywords = ["stop", "wait", "cancel", "quiet", "shut up", "never mind", "nevermind", "hold on", "pause"]
+            let words = norm.split(separator: " ").map(String.init)
+            if stopKeywords.contains(where: { kw in
+                if kw.contains(" ") { return norm.contains(kw) }
+                return words.contains(kw)
+            }) {
+                teardownRecognitionOnly()
+                mode = .stopped
+                onBargeInDetected?(nil)
+                return
+            }
+
+            if let match = matchWakePhrase(in: bestText, preferLastOccurrence: true) {
+                teardownRecognitionOnly()
+                mode = .stopped
+                let rem = match.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+                onBargeInDetected?(rem.isEmpty ? nil : rem)
+                return
             }
 
         case .activeListening(let pushToTalk):
@@ -684,39 +737,18 @@ final class AudioVoiceEngine: ObservableObject {
     }
 
     private func normalizeForWake(_ raw: String) -> String {
-        raw.lowercased()
-            .replacingOccurrences(of: #"[^\p{L}\p{N}\s]"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        SiaIntentParsers.normalizeForWake(raw)
     }
 
     /// Strict word-boundary wake-phrase matching ("Sia", "Hey Sia", phonetic variants).
     /// Never false-triggers on substrings inside words like "Asia", "amnesia", or "fantasia".
     private func matchWakePhrase(in rawText: String, preferLastOccurrence: Bool) -> WakeMatch? {
-        let normalized = normalizeForWake(rawText)
-        guard !normalized.isEmpty else { return nil }
-
-        let variants = settings.wakePhraseVariants // already sorted longest-first
-        let fullRange = NSRange(normalized.startIndex..., in: normalized)
-
-        for phrase in variants {
-            let escaped = NSRegularExpression.escapedPattern(for: phrase)
-            let pattern = "(?:^|\\s)(\(escaped))(?=\\s|$)"
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-                continue
-            }
-            let matches = regex.matches(in: normalized, range: fullRange)
-            guard let chosen = preferLastOccurrence ? matches.last : matches.first,
-                  let matchRange = Range(chosen.range(at: 1), in: normalized) else {
-                continue
-            }
-
-            let prefix = String(normalized[..<matchRange.upperBound])
-            let trailing = String(normalized[matchRange.upperBound...])
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            return WakeMatch(prefixBeforeRemainder: prefix, remainder: trailing)
-        }
-        return nil
+        guard let matched = SiaIntentParsers.matchWakePhrase(
+            in: rawText,
+            variants: settings.wakePhraseVariants,
+            preferLastOccurrence: preferLastOccurrence
+        ) else { return nil }
+        return WakeMatch(prefixBeforeRemainder: matched.prefixBeforeRemainder, remainder: matched.remainder)
     }
 
     /// Adaptive endpointing: crisp short actions execute ~0.65s after you stop speaking;
@@ -746,9 +778,9 @@ final class AudioVoiceEngine: ObservableObject {
         }
     }
 
-    private func scheduleNoSpeechTimeout() {
+    private func scheduleNoSpeechTimeout(customDuration: Double? = nil) {
         noSpeechTimeoutTimer?.invalidate()
-        let duration = max(2.5, min(12.0, settings.listeningTimeoutSeconds))
+        let duration = customDuration ?? max(2.5, min(12.0, settings.listeningTimeoutSeconds))
         noSpeechTimeoutTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, case .activeListening(let ptt) = self.mode, !ptt, !self.hasDetectedSpeech else { return }

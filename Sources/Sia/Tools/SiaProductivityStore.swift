@@ -13,6 +13,7 @@ final class SiaProductivityStore: ObservableObject {
 
     private var tickTimer: Timer?
     private let notesFileURL: URL
+    private let timersFileURL: URL
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -20,7 +21,9 @@ final class SiaProductivityStore: ObservableObject {
         let dir = appSupport.appendingPathComponent("Sia", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.notesFileURL = dir.appendingPathComponent("notes.json")
+        self.timersFileURL = dir.appendingPathComponent("timers.json")
         loadNotes()
+        loadTimers()
     }
 
     // MARK: - Timers & Reminders
@@ -43,6 +46,7 @@ final class SiaProductivityStore: ObservableObject {
         )
         activeTimers.append(item)
         activeTimers.sort { $0.fireDate < $1.fireDate }
+        saveTimers()
         ensureTickTimerRunning()
         requestNotificationPermissionIfNeeded()
         return item
@@ -50,6 +54,7 @@ final class SiaProductivityStore: ObservableObject {
 
     func cancelTimer(id: UUID) {
         activeTimers.removeAll { $0.id == id }
+        saveTimers()
         stopTickTimerIfEmpty()
     }
 
@@ -61,6 +66,7 @@ final class SiaProductivityStore: ObservableObject {
            !q.isEmpty, q != "all", q != "my", q != "the", q != "timer" {
             let before = activeTimers.count
             activeTimers.removeAll { $0.label.lowercased().contains(q) }
+            saveTimers()
             stopTickTimerIfEmpty()
             let removed = before - activeTimers.count
             if removed > 0 {
@@ -69,6 +75,7 @@ final class SiaProductivityStore: ObservableObject {
         }
         let count = activeTimers.count
         activeTimers.removeAll()
+        saveTimers()
         stopTickTimerIfEmpty()
         return count == 1 ? "Cancelled your timer." : "Cancelled all \(count) timers."
     }
@@ -124,6 +131,7 @@ final class SiaProductivityStore: ObservableObject {
         let expired = activeTimers.filter { $0.fireDate <= now }
         if !expired.isEmpty {
             activeTimers.removeAll { $0.fireDate <= now }
+            saveTimers()
             for item in expired {
                 postLocalNotification(for: item)
                 onTimerCompleted?(item)
@@ -132,6 +140,27 @@ final class SiaProductivityStore: ObservableObject {
         // Trigger UI refresh for countdown display
         objectWillChange.send()
         stopTickTimerIfEmpty()
+    }
+
+    private func loadTimers() {
+        guard let data = try? Data(contentsOf: timersFileURL),
+              let decoded = try? JSONDecoder().decode([SiaTimerItem].self, from: data) else {
+            activeTimers = []
+            return
+        }
+        let now = Date()
+        // Restore any timers that are still running (drop stale timers expired > 2 minutes ago)
+        activeTimers = decoded.filter { $0.fireDate > now }.sorted { $0.fireDate < $1.fireDate }
+        saveTimers()
+        if !activeTimers.isEmpty {
+            ensureTickTimerRunning()
+        }
+    }
+
+    private func saveTimers() {
+        if let data = try? JSONEncoder().encode(activeTimers) {
+            try? data.write(to: timersFileURL, options: .atomic)
+        }
     }
 
     private func postLocalNotification(for item: SiaTimerItem) {
@@ -157,6 +186,7 @@ final class SiaProductivityStore: ObservableObject {
             notes.removeLast()
         }
         saveNotes()
+        AppleEcosystemService.shared.syncNoteIfEnabled(trimmed)
         return "Saved to your notes: \(trimmed)."
     }
 

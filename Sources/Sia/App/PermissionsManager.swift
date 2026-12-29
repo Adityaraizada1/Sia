@@ -2,6 +2,8 @@ import Foundation
 import AVFoundation
 import Speech
 import ApplicationServices
+import CoreGraphics
+import EventKit
 import AppKit
 
 @MainActor
@@ -11,6 +13,9 @@ final class PermissionsManager: ObservableObject {
     @Published var microphoneGranted: Bool = false
     @Published var speechRecognitionGranted: Bool = false
     @Published var accessibilityGranted: Bool = false
+    @Published var screenRecordingGranted: Bool = false
+    @Published var calendarGranted: Bool = false
+    @Published var remindersGranted: Bool = false
 
     private var pollTimer: Timer?
 
@@ -26,6 +31,13 @@ final class PermissionsManager: ObservableObject {
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechRecognitionGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
         accessibilityGranted = AXIsProcessTrusted()
+        screenRecordingGranted = CGPreflightScreenCaptureAccess()
+
+        let calStatus = EKEventStore.authorizationStatus(for: .event)
+        calendarGranted = (calStatus == .fullAccess)
+
+        let remStatus = EKEventStore.authorizationStatus(for: .reminder)
+        remindersGranted = (remStatus == .fullAccess)
     }
 
     func startPolling() {
@@ -65,6 +77,37 @@ final class PermissionsManager: ObservableObject {
         refresh()
     }
 
+    @discardableResult
+    func requestScreenRecordingPrompt() -> Bool {
+        let granted = CGRequestScreenCaptureAccess()
+        screenRecordingGranted = granted || CGPreflightScreenCaptureAccess()
+        return screenRecordingGranted
+    }
+
+    func requestCalendarAccess() async -> Bool {
+        let store = EKEventStore()
+        do {
+            let granted = try await store.requestFullAccessToEvents()
+            calendarGranted = granted
+            return granted
+        } catch {
+            refresh()
+            return calendarGranted
+        }
+    }
+
+    func requestRemindersAccess() async -> Bool {
+        let store = EKEventStore()
+        do {
+            let granted = try await store.requestFullAccessToReminders()
+            remindersGranted = granted
+            return granted
+        } catch {
+            refresh()
+            return remindersGranted
+        }
+    }
+
     func openSystemSettings(pane: SettingsPane) {
         let urlString: String
         switch pane {
@@ -76,6 +119,12 @@ final class PermissionsManager: ObservableObject {
             urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         case .automation:
             urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+        case .screenRecording:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        case .calendars:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+        case .reminders:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders"
         }
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
@@ -87,5 +136,8 @@ final class PermissionsManager: ObservableObject {
         case speech
         case accessibility
         case automation
+        case screenRecording
+        case calendars
+        case reminders
     }
 }

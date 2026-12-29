@@ -108,7 +108,7 @@ struct MacSystemSnapshot: Codable, Equatable {
 
 // MARK: - Native Timers & Quick Notes Models
 
-struct SiaTimerItem: Identifiable, Equatable {
+struct SiaTimerItem: Identifiable, Codable, Equatable {
     let id: UUID
     let label: String
     let durationSeconds: TimeInterval
@@ -127,6 +127,33 @@ struct SiaTimerItem: Identifiable, Equatable {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+// MARK: - Destructive Action Confirmation
+
+struct PendingConfirmation: Identifiable, Equatable {
+    let id: UUID
+    let actionID: String
+    let title: String
+    let detail: String
+    let confirmLabel: String
+    let payload: String?
+
+    init(
+        id: UUID = UUID(),
+        actionID: String,
+        title: String,
+        detail: String,
+        confirmLabel: String = "Confirm",
+        payload: String? = nil
+    ) {
+        self.id = id
+        self.actionID = actionID
+        self.title = title
+        self.detail = detail
+        self.confirmLabel = confirmLabel
+        self.payload = payload
     }
 }
 
@@ -178,7 +205,7 @@ struct WebSearchBundle: Equatable {
 
 // MARK: - Conversation Model
 
-struct ConversationEntry: Identifiable, Equatable {
+struct ConversationEntry: Identifiable, Codable, Equatable {
     let id: UUID
     let timestamp: Date
     let userPrompt: String
@@ -192,6 +219,8 @@ struct ConversationEntry: Identifiable, Equatable {
     let isStreaming: Bool
     let isCompactConfirmation: Bool
     let quickDismissDelay: Double?
+    let canInsertIntoActiveApp: Bool
+    let replacementText: String?
 
     init(
         id: UUID = UUID(),
@@ -206,7 +235,9 @@ struct ConversationEntry: Identifiable, Equatable {
         usedOfflineFallback: Bool = false,
         isStreaming: Bool = false,
         isCompactConfirmation: Bool = false,
-        quickDismissDelay: Double? = nil
+        quickDismissDelay: Double? = nil,
+        canInsertIntoActiveApp: Bool = false,
+        replacementText: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -221,6 +252,8 @@ struct ConversationEntry: Identifiable, Equatable {
         self.isStreaming = isStreaming
         self.isCompactConfirmation = isCompactConfirmation
         self.quickDismissDelay = quickDismissDelay
+        self.canInsertIntoActiveApp = canInsertIntoActiveApp
+        self.replacementText = replacementText
     }
 }
 
@@ -275,6 +308,36 @@ final class SiaSettings: ObservableObject {
     @Published var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "sia.hasCompletedOnboarding") }
     }
+    @Published var continuousConversation: Bool {
+        didSet { UserDefaults.standard.set(continuousConversation, forKey: "sia.continuousConversation") }
+    }
+    @Published var followUpWindowSeconds: Double {
+        didSet { UserDefaults.standard.set(followUpWindowSeconds, forKey: "sia.followUpWindowSeconds") }
+    }
+    @Published var voiceBargeInEnabled: Bool {
+        didSet { UserDefaults.standard.set(voiceBargeInEnabled, forKey: "sia.voiceBargeInEnabled") }
+    }
+    @Published var globalQuickTypeEnabled: Bool {
+        didSet { UserDefaults.standard.set(globalQuickTypeEnabled, forKey: "sia.globalQuickTypeEnabled") }
+    }
+    @Published var menuBarOnlyMode: Bool {
+        didSet { UserDefaults.standard.set(menuBarOnlyMode, forKey: "sia.menuBarOnlyMode") }
+    }
+    @Published var launchAtLogin: Bool {
+        didSet { UserDefaults.standard.set(launchAtLogin, forKey: "sia.launchAtLogin") }
+    }
+    @Published var customVoiceEnginePath: String {
+        didSet { UserDefaults.standard.set(customVoiceEnginePath, forKey: "sia.customVoiceEnginePath") }
+    }
+    @Published var visionModelOverride: String {
+        didSet { UserDefaults.standard.set(visionModelOverride, forKey: "sia.visionModelOverride") }
+    }
+    @Published var syncNotesToAppleNotes: Bool {
+        didSet { UserDefaults.standard.set(syncNotesToAppleNotes, forKey: "sia.syncNotesToAppleNotes") }
+    }
+    @Published var markdownNotesFolderPath: String {
+        didSet { UserDefaults.standard.set(markdownNotesFolderPath, forKey: "sia.markdownNotesFolderPath") }
+    }
 
     private init() {
         let d = UserDefaults.standard
@@ -297,6 +360,17 @@ final class SiaSettings: ObservableObject {
         let storedDismiss = d.object(forKey: "sia.autoDismissSeconds") as? Double
         self.autoDismissSeconds = storedDismiss ?? 5.0
         self.hasCompletedOnboarding = d.bool(forKey: "sia.hasCompletedOnboarding")
+        self.continuousConversation = d.object(forKey: "sia.continuousConversation") as? Bool ?? true
+        let storedFollowUp = d.object(forKey: "sia.followUpWindowSeconds") as? Double
+        self.followUpWindowSeconds = storedFollowUp ?? 5.0
+        self.voiceBargeInEnabled = d.object(forKey: "sia.voiceBargeInEnabled") as? Bool ?? true
+        self.globalQuickTypeEnabled = d.object(forKey: "sia.globalQuickTypeEnabled") as? Bool ?? true
+        self.menuBarOnlyMode = d.bool(forKey: "sia.menuBarOnlyMode")
+        self.launchAtLogin = d.bool(forKey: "sia.launchAtLogin")
+        self.customVoiceEnginePath = d.string(forKey: "sia.customVoiceEnginePath") ?? ""
+        self.visionModelOverride = d.string(forKey: "sia.visionModelOverride") ?? ""
+        self.syncNotesToAppleNotes = d.bool(forKey: "sia.syncNotesToAppleNotes")
+        self.markdownNotesFolderPath = d.string(forKey: "sia.markdownNotesFolderPath") ?? ""
     }
 
     /// Extracted core AI name from wakePhrase (e.g. "hey sia" -> "sia").

@@ -93,7 +93,7 @@ struct MenuBarPopoverView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Type to Sia (⌘K)")
+                .help("Type to Sia (⌥Space / ⌘K)")
             }
 
             // Clean Side-by-Side Control Tiles
@@ -197,39 +197,43 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            // Last Exchange Quick-Recall Pill (if history exists)
-            if let last = coordinator.history.first {
-                Button(action: {
-                    onClosePopover()
-                    coordinator.showHistoryEntry(last)
-                }) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.5))
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(last.userPrompt)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.84))
-                                .lineLimit(1)
-                            Text(last.assistantReply)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.46))
-                                .lineLimit(1)
+            // Recent Persisted Exchanges Quick-Recall (up to 3)
+            if !coordinator.history.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(coordinator.history.prefix(3)) { item in
+                        Button(action: {
+                            onClosePopover()
+                            coordinator.showHistoryEntry(item)
+                        }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.48))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.userPrompt)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .lineLimit(1)
+                                    Text(item.assistantReply)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.white.opacity(0.46))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white.opacity(0.35))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.white.opacity(0.05))
+                            )
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.white.opacity(0.35))
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color.white.opacity(0.05))
-                    )
                 }
-                .buttonStyle(.plain)
             }
 
             // Permissions nudge only when needed
@@ -414,6 +418,19 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Continuous Conversation & Barge-In") {
+                Toggle("Hands-free follow-up window after speaking", isOn: $settings.continuousConversation)
+                if settings.continuousConversation {
+                    Slider(value: $settings.followUpWindowSeconds, in: 3...10, step: 0.5) {
+                        Text("Follow-up listen window: \(String(format: "%.1f", settings.followUpWindowSeconds))s")
+                    }
+                }
+                Toggle("Voice Barge-In (say “Stop” or “Sia” while speaking)", isOn: $settings.voiceBargeInEnabled)
+                Text("Uses built-in MacBook hardware echo cancellation so you can interrupt Sia naturally without false triggers.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Option (⌥) Key Global Trigger") {
                 Picker("Trigger Behavior", selection: $settings.optionKeyMode) {
                     ForEach(OptionKeyTriggerMode.allCases) { mode in
@@ -421,6 +438,8 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
+
+                Toggle("Global Quick Type shortcut (⌥ + Space from any app)", isOn: $settings.globalQuickTypeEnabled)
 
                 Text(settings.optionKeyMode.subtitle)
                     .font(.caption)
@@ -439,7 +458,9 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Pop-Up Auto-Hide") {
+            Section("App Behavior & Auto-Hide") {
+                Toggle("Launch Sia at Login", isOn: $settings.launchAtLogin)
+                Toggle("Menu Bar Only (hide Sia from Dock & Cmd+Tab)", isOn: $settings.menuBarOnlyMode)
                 Slider(value: $settings.listeningTimeoutSeconds, in: 3...10, step: 0.5) {
                     Text("Listening timeout: \(String(format: "%.1f", settings.listeningTimeoutSeconds))s")
                 }
@@ -485,6 +506,20 @@ struct SettingsView: View {
                 Button("Preview Sia's Voice") {
                     coordinator.synthesizer.speak("Hi, I'm Sia. I respond right away when you call my name, and I can open apps, set timers, read your clipboard, or play anything on YouTube.")
                 }
+            }
+
+            Section("Custom Voice Engine Folder (Optional)") {
+                HStack {
+                    TextField("Auto-detect (leave blank)", text: $settings.customVoiceEnginePath)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Reconnect") {
+                        coordinator.synthesizer.startNeuralEngineIfInstalled()
+                    }
+                    .controlSize(.small)
+                }
+                Text("Automatically searches Application Support, App Resources, and ~/Documents/Sia/voice-engine. Set a custom path only if you placed voice-engine elsewhere.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -537,6 +572,20 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Screen-Aware Vision") {
+                if !coordinator.brain.installedModels.isEmpty {
+                    Picker("Vision Model", selection: $settings.visionModelOverride) {
+                        Text("Auto (Best local VLM, else Apple Vision OCR)").tag("")
+                        ForEach(coordinator.brain.installedModels, id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                }
+                Text("Ask “Look at my screen” or “What error is on my screen?”. Uses local vision models (like qwen2.5vl / gemma3) if installed, and always extracts crisp on-device Apple Vision OCR text.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Live Web Search & Accuracy") {
                 Toggle("Automatic live web search (news, weather, real-time facts)", isOn: $settings.autoWebSearch)
                 Text("Ask “search on web for ...” anytime, or let Sia automatically check live web sources for current events, weather, and facts.")
@@ -544,9 +593,15 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Conversation Memory") {
-                Button("Clear Short-Term Memory") {
-                    coordinator.brain.resetConversation()
+            Section("Conversation Memory & History") {
+                HStack {
+                    Button("Clear Short-Term Memory") {
+                        coordinator.brain.resetConversation()
+                    }
+                    Button("Clear Saved History (\(coordinator.history.count))", role: .destructive) {
+                        coordinator.clearHistory()
+                    }
+                    .disabled(coordinator.history.isEmpty)
                 }
             }
         }
@@ -600,65 +655,109 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section("Apple Notes & Markdown Sync") {
+                Toggle("Also append quick notes to Apple Notes (“Sia Notes”)", isOn: $settings.syncNotesToAppleNotes)
+                TextField("Markdown / Obsidian folder (optional, e.g. ~/Documents/Vault)", text: $settings.markdownNotesFolderPath)
+                    .textFieldStyle(.roundedBorder)
+                Text("Timers now persist automatically across restarts. Quick notes stay local and can optionally mirror to Apple Notes or a Markdown file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
 
     private var permissionsTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Sia runs 100% locally on your MacBook. Grant these three permissions for hands-free listening and global Option-key summoning:")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Sia runs 100% locally on your MacBook. Core permissions enable voice & hotkeys; optional permissions unlock Screen Vision, Calendar, and Apple Reminders:")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
 
-            permissionRow(
-                title: "Default MacBook Microphone",
-                subtitle: "Listens when you say “Sia”, “Hey Sia”, or press ⌥.",
-                granted: permissions.microphoneGranted,
-                buttonTitle: "Allow Mic"
-            ) {
-                Task {
-                    let ok = await permissions.requestMicrophone()
-                    if !ok { permissions.openSystemSettings(pane: .microphone) }
-                    coordinator.refreshWakeWordState()
+                permissionRow(
+                    title: "Default MacBook Microphone",
+                    subtitle: "Listens when you say “Sia”, “Hey Sia”, or press ⌥.",
+                    granted: permissions.microphoneGranted,
+                    buttonTitle: "Allow Mic"
+                ) {
+                    Task {
+                        let ok = await permissions.requestMicrophone()
+                        if !ok { permissions.openSystemSettings(pane: .microphone) }
+                        coordinator.refreshWakeWordState()
+                    }
                 }
-            }
 
-            permissionRow(
-                title: "On-Device Speech Recognition",
-                subtitle: "Converts your voice into live captions privately on Apple Silicon.",
-                granted: permissions.speechRecognitionGranted,
-                buttonTitle: "Allow Speech"
-            ) {
-                Task {
-                    let ok = await permissions.requestSpeechRecognition()
-                    if !ok { permissions.openSystemSettings(pane: .speech) }
-                    coordinator.refreshWakeWordState()
+                permissionRow(
+                    title: "On-Device Speech Recognition",
+                    subtitle: "Converts your voice into live captions privately on Apple Silicon.",
+                    granted: permissions.speechRecognitionGranted,
+                    buttonTitle: "Allow Speech"
+                ) {
+                    Task {
+                        let ok = await permissions.requestSpeechRecognition()
+                        if !ok { permissions.openSystemSettings(pane: .speech) }
+                        coordinator.refreshWakeWordState()
+                    }
                 }
-            }
 
-            permissionRow(
-                title: "Accessibility (Global ⌥ Hotkey)",
-                subtitle: "Lets the Option key summon Sia over any app or full-screen Space.",
-                granted: permissions.accessibilityGranted,
-                buttonTitle: "Open Accessibility"
-            ) {
-                permissions.requestAccessibilityPrompt()
-                permissions.openSystemSettings(pane: .accessibility)
-            }
-
-            Spacer()
-
-            HStack {
-                Spacer()
-                Button("Re-check & Restart Monitors") {
-                    permissions.refresh()
-                    coordinator.restartHotkeyMonitor()
-                    coordinator.refreshWakeWordState()
+                permissionRow(
+                    title: "Accessibility (Global ⌥ Hotkey & Selection)",
+                    subtitle: "Enables ⌥ / ⌥Space shortcuts and Selected-Text inline writing actions.",
+                    granted: permissions.accessibilityGranted,
+                    buttonTitle: "Open Accessibility"
+                ) {
+                    permissions.requestAccessibilityPrompt()
+                    permissions.openSystemSettings(pane: .accessibility)
                 }
-                .buttonStyle(.borderedProminent)
+
+                permissionRow(
+                    title: "Screen Recording (Screen-Aware Vision)",
+                    subtitle: "Optional. Lets Sia see errors or summarize your active window locally.",
+                    granted: permissions.screenRecordingGranted,
+                    buttonTitle: "Allow Screen"
+                ) {
+                    let ok = permissions.requestScreenRecordingPrompt()
+                    if !ok { permissions.openSystemSettings(pane: .screenRecording) }
+                }
+
+                permissionRow(
+                    title: "Apple Calendar",
+                    subtitle: "Optional. Ask “What's on my calendar today?” or schedule meetings.",
+                    granted: permissions.calendarGranted,
+                    buttonTitle: "Allow Calendar"
+                ) {
+                    Task {
+                        let ok = await permissions.requestCalendarAccess()
+                        if !ok { permissions.openSystemSettings(pane: .calendars) }
+                    }
+                }
+
+                permissionRow(
+                    title: "Apple Reminders",
+                    subtitle: "Optional. Sync reminders with iCloud & iPhone via EventKit.",
+                    granted: permissions.remindersGranted,
+                    buttonTitle: "Allow Reminders"
+                ) {
+                    Task {
+                        let ok = await permissions.requestRemindersAccess()
+                        if !ok { permissions.openSystemSettings(pane: .reminders) }
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Re-check & Restart Monitors") {
+                        permissions.refresh()
+                        coordinator.restartHotkeyMonitor()
+                        coordinator.refreshWakeWordState()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.top, 4)
             }
+            .padding(.top, 4)
         }
-        .padding(.top, 4)
     }
 
     private func permissionRow(title: String, subtitle: String, granted: Bool, buttonTitle: String, action: @escaping () -> Void) -> some View {

@@ -109,10 +109,13 @@ class VoiceHandler(BaseHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 65536:
+                self._send_json(413, {"error": "invalid payload size"})
+                return
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
-            text = (data.get("text") or "").strip()
-            voice = (data.get("voice") or "af_heart").strip()
+            text = (data.get("text") or "").strip()[:4000]
+            voice = (data.get("voice") or "af_heart").strip()[:64]
             speed = float(data.get("speed") or 1.04)
             speed = max(0.75, min(1.35, speed))
 

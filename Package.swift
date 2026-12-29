@@ -28,7 +28,19 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("UserNotifications")
+                .linkedFramework("UserNotifications"),
+                .linkedFramework("EventKit"),
+                .linkedFramework("Vision"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("ServiceManagement")
+            ]
+        ),
+        .testTarget(
+            name: "SiaTests",
+            dependencies: ["Sia"],
+            path: "Tests/SiaTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
             ]
         )
     ]

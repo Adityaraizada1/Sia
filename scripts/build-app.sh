@@ -62,9 +62,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.8.1</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -77,6 +77,12 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>Sia uses on-device speech recognition to transcribe your voice privately on your Mac.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Sia uses Automation to open apps, control system settings, and automate tasks when you ask.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Sia uses Screen Recording only when you ask her to look at or read your screen locally.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Sia reads and creates Calendar events on your Mac when you ask about your schedule.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Sia reads and creates Apple Reminders on your Mac when you ask her to manage reminders.</string>
 </dict>
 </plist>
 PLIST

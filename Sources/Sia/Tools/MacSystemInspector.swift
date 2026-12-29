@@ -1296,7 +1296,7 @@ final class MacSystemInspector {
 
 // MARK: - Crash-Safe Pure-Swift Arithmetic Evaluator (Replaces Unsafe NSExpression)
 
-private struct SafeMathEvaluator {
+struct SafeMathEvaluator {
     private let chars: [Character]
     private var idx: Int = 0
 
