@@ -1,0 +1,289 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Assistant State Machine
+
+enum AssistantPhase: Equatable {
+    case idle
+    case listening
+    case thinking(status: String)
+    case speaking
+    case error(String)
+
+    var label: String {
+        switch self {
+        case .idle: return "Ready"
+        case .listening: return "Listening"
+        case .thinking(let status): return status
+        case .speaking: return "Sia"
+        case .error: return "Attention"
+        }
+    }
+
+    var isActive: Bool {
+        if case .idle = self { return false }
+        return true
+    }
+
+    var shaderMode: Float {
+        switch self {
+        case .idle: return 0.0
+        case .listening: return 1.0
+        case .thinking: return 2.0
+        case .speaking: return 3.0
+        case .error: return 4.0
+        }
+    }
+}
+
+enum OptionKeyTriggerMode: String, CaseIterable, Identifiable, Codable {
+    case smart = "smart"
+    case singleTap = "singleTap"
+    case holdOnly = "holdOnly"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .smart: return "Smart Option (Double-Tap or Hold ⌥)"
+        case .singleTap: return "Single-Tap Option (Solo ⌥)"
+        case .holdOnly: return "Hold Option Only (Push-to-Talk ⌥)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .smart: return "Double-tap ⌥ to toggle listening, or hold ⌥ alone for Push-to-Talk. Zero shortcut conflicts."
+        case .singleTap: return "A clean solo tap of ⌥ toggles listening. Automatically ignored when used with another key."
+        case .holdOnly: return "Hold ⌥ while speaking and release to send immediately."
+        }
+    }
+}
+
+// MARK: - System Snapshot Data Models
+
+struct RunningAppSummary: Identifiable, Codable, Hashable {
+    var id: Int { pid }
+    let pid: Int
+    let name: String
+    let bundleIdentifier: String
+    let isActive: Bool
+    let cpuPercent: Double
+    let memoryMB: Double
+}
+
+struct ProcessMetric: Identifiable, Codable, Hashable {
+    var id: Int { pid }
+    let pid: Int
+    let name: String
+    let cpuPercent: Double
+    let memoryMB: Double
+    let category: String
+}
+
+struct ListeningPortInfo: Identifiable, Codable, Hashable {
+    var id: String { "\(pid)-\(port)" }
+    let pid: Int
+    let processName: String
+    let port: String
+}
+
+struct MacSystemSnapshot: Codable, Equatable {
+    let capturedAt: Date
+    let frontmostApp: String
+    let activeWindowTitle: String
+    let cpuUsagePercent: Double
+    let memoryUsedGB: Double
+    let memoryTotalGB: Double
+    let memoryPressure: String
+    let batteryPercent: Int?
+    let isCharging: Bool
+    let diskFreeGB: Double
+    let diskTotalGB: Double
+    let uptimeSummary: String
+    let runningApps: [RunningAppSummary]
+    let topProcesses: [ProcessMetric]
+    let devServers: [ListeningPortInfo]
+}
+
+// MARK: - Native Timers & Quick Notes Models
+
+struct SiaTimerItem: Identifiable, Equatable {
+    let id: UUID
+    let label: String
+    let durationSeconds: TimeInterval
+    let fireDate: Date
+
+    var remainingSeconds: TimeInterval {
+        max(0, fireDate.timeIntervalSinceNow)
+    }
+
+    var formattedRemaining: String {
+        let total = Int(ceil(remainingSeconds))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+struct SiaNoteItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    let createdAt: Date
+    let text: String
+
+    init(id: UUID = UUID(), createdAt: Date = Date(), text: String) {
+        self.id = id
+        self.createdAt = createdAt
+        self.text = text
+    }
+}
+
+// MARK: - Conversation Model
+
+struct ConversationEntry: Identifiable, Equatable {
+    let id: UUID
+    let timestamp: Date
+    let userPrompt: String
+    var assistantReply: String
+    let toolsUsed: [String]
+    let actionBadges: [String]
+    let snapshot: MacSystemSnapshot?
+    let usedOfflineFallback: Bool
+    let isStreaming: Bool
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        userPrompt: String,
+        assistantReply: String,
+        toolsUsed: [String] = [],
+        actionBadges: [String] = [],
+        snapshot: MacSystemSnapshot? = nil,
+        usedOfflineFallback: Bool = false,
+        isStreaming: Bool = false
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.userPrompt = userPrompt
+        self.assistantReply = assistantReply
+        self.toolsUsed = toolsUsed
+        self.actionBadges = actionBadges
+        self.snapshot = snapshot
+        self.usedOfflineFallback = usedOfflineFallback
+        self.isStreaming = isStreaming
+    }
+}
+
+// MARK: - Persisted Settings
+
+@MainActor
+final class SiaSettings: ObservableObject {
+    static let shared = SiaSettings()
+
+    @Published var wakeWordEnabled: Bool {
+        didSet { UserDefaults.standard.set(wakeWordEnabled, forKey: "sia.wakeWordEnabled") }
+    }
+    @Published var instantNameWake: Bool {
+        didSet { UserDefaults.standard.set(instantNameWake, forKey: "sia.instantNameWake") }
+    }
+    @Published var wakePhrase: String {
+        didSet { UserDefaults.standard.set(wakePhrase, forKey: "sia.wakePhrase") }
+    }
+    @Published var optionKeyMode: OptionKeyTriggerMode {
+        didSet { UserDefaults.standard.set(optionKeyMode.rawValue, forKey: "sia.optionKeyMode") }
+    }
+    @Published var ollamaURL: String {
+        didSet { UserDefaults.standard.set(ollamaURL, forKey: "sia.ollamaURL") }
+    }
+    @Published var selectedModel: String {
+        didSet { UserDefaults.standard.set(selectedModel, forKey: "sia.selectedModel") }
+    }
+    @Published var neuralVoiceID: String {
+        didSet { UserDefaults.standard.set(neuralVoiceID, forKey: "sia.neuralVoiceID") }
+    }
+    @Published var speechRate: Float {
+        didSet { UserDefaults.standard.set(speechRate, forKey: "sia.speechRate") }
+    }
+    @Published var speakResponses: Bool {
+        didSet { UserDefaults.standard.set(speakResponses, forKey: "sia.speakResponses") }
+    }
+    @Published var soundEffectsEnabled: Bool {
+        didSet { UserDefaults.standard.set(soundEffectsEnabled, forKey: "sia.soundEffectsEnabled") }
+    }
+    @Published var listeningTimeoutSeconds: Double {
+        didSet { UserDefaults.standard.set(listeningTimeoutSeconds, forKey: "sia.listeningTimeoutSeconds") }
+    }
+    @Published var autoDismissSeconds: Double {
+        didSet { UserDefaults.standard.set(autoDismissSeconds, forKey: "sia.autoDismissSeconds") }
+    }
+    @Published var hasCompletedOnboarding: Bool {
+        didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "sia.hasCompletedOnboarding") }
+    }
+
+    private init() {
+        let d = UserDefaults.standard
+        self.wakeWordEnabled = d.object(forKey: "sia.wakeWordEnabled") as? Bool ?? true
+        self.instantNameWake = d.object(forKey: "sia.instantNameWake") as? Bool ?? true
+        self.wakePhrase = d.string(forKey: "sia.wakePhrase") ?? "hey sia"
+        let modeRaw = d.string(forKey: "sia.optionKeyMode") ?? OptionKeyTriggerMode.smart.rawValue
+        self.optionKeyMode = OptionKeyTriggerMode(rawValue: modeRaw) ?? .smart
+        self.ollamaURL = d.string(forKey: "sia.ollamaURL") ?? "http://127.0.0.1:11434"
+        self.selectedModel = d.string(forKey: "sia.selectedModel") ?? ""
+        self.neuralVoiceID = d.string(forKey: "sia.neuralVoiceID") ?? "af_heart"
+        let storedRate = d.object(forKey: "sia.speechRate") as? Float
+        self.speechRate = storedRate ?? 0.51
+        self.speakResponses = d.object(forKey: "sia.speakResponses") as? Bool ?? true
+        self.soundEffectsEnabled = d.object(forKey: "sia.soundEffectsEnabled") as? Bool ?? true
+        let storedListenTimeout = d.object(forKey: "sia.listeningTimeoutSeconds") as? Double
+        self.listeningTimeoutSeconds = storedListenTimeout ?? 4.5
+        let storedDismiss = d.object(forKey: "sia.autoDismissSeconds") as? Double
+        self.autoDismissSeconds = storedDismiss ?? 5.0
+        self.hasCompletedOnboarding = d.bool(forKey: "sia.hasCompletedOnboarding")
+    }
+
+    /// Extracted core AI name from wakePhrase (e.g. "hey sia" -> "sia").
+    var coreWakeName: String {
+        let base = wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stripped = base
+            .replacingOccurrences(of: #"^(hey|hi|ok|okay|hello|yo)\s+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? "sia" : stripped
+    }
+
+    /// Phonetic variants matched with strict word-boundaries so calling "Sia" or "Hey Sia" triggers instantly
+    /// without false-triggering on substrings like "Asia" or "amnesia".
+    var wakePhraseVariants: [String] {
+        let base = wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = coreWakeName
+        var variants: [String] = []
+        if !base.isEmpty { variants.append(base) }
+
+        if name == "sia" {
+            let prefixes = ["hey ", "hi ", "ok ", "okay ", "hello ", "yo "]
+            let nameForms = ["sia", "siya", "see ya", "see a", "seeya", "cia", "sya", "thea", "tia", "zia"]
+            for p in prefixes {
+                for n in nameForms {
+                    variants.append(p + n)
+                }
+            }
+            // Instant direct name wake ("Sia", "Siya", "Sya") with strict word boundary
+            if instantNameWake {
+                variants.append(contentsOf: ["sia", "siya", "sya", "zia", "thea"])
+            }
+        } else {
+            variants.append("hey \(name)")
+            variants.append("hi \(name)")
+            variants.append("ok \(name)")
+            variants.append("okay \(name)")
+            variants.append("hello \(name)")
+            if instantNameWake {
+                variants.append(name)
+            }
+        }
+        return Array(Set(variants)).sorted { $0.count > $1.count }
+    }
+}

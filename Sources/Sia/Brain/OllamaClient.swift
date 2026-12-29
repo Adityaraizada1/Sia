@@ -1,0 +1,336 @@
+import Foundation
+
+// MARK: - Ollama API Models
+
+enum OllamaError: LocalizedError {
+    case unreachable(String)
+    case noModelsInstalled
+    case toolsNotSupported
+    case apiError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unreachable(let url):
+            return "Ollama isn't running at \(url). Launch Ollama or run `ollama serve`."
+        case .noModelsInstalled:
+            return "No Ollama models installed yet. Run `ollama pull qwen2.5:7b` in Terminal."
+        case .toolsNotSupported:
+            return "Selected Ollama model does not support native tool calling."
+        case .apiError(let msg):
+            return msg
+        }
+    }
+}
+
+struct OllamaTagsResponse: Decodable {
+    struct ModelTag: Decodable {
+        let name: String
+    }
+    let models: [ModelTag]
+}
+
+struct OllamaChatMessage: Codable {
+    let role: String // "system", "user", "assistant", "tool"
+    let content: String
+    let toolCalls: [OllamaToolCall]?
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case content
+        case toolCalls = "tool_calls"
+    }
+
+    init(role: String, content: String, toolCalls: [OllamaToolCall]? = nil) {
+        self.role = role
+        self.content = content
+        self.toolCalls = toolCalls
+    }
+}
+
+struct OllamaToolCall: Codable {
+    struct FunctionCall: Codable {
+        let name: String
+        let arguments: [String: JSONValue]?
+    }
+    let function: FunctionCall
+}
+
+/// Flexible JSON value decoder/encoder for tool arguments from local LLMs.
+enum JSONValue: Codable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    var stringValue: String? {
+        switch self {
+        case .string(let s): return s
+        case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(n)) : String(n)
+        case .bool(let b): return b ? "true" : "false"
+        case .null: return nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else {
+            self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .number(let n): try container.encode(n)
+        case .bool(let b): try container.encode(b)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
+struct OllamaChatResponse: Decodable {
+    let message: OllamaChatMessage
+    let done: Bool?
+}
+
+private struct OllamaStreamChunk: Decodable {
+    struct PartialMessage: Decodable {
+        let role: String?
+        let content: String?
+    }
+    let message: PartialMessage?
+    let done: Bool?
+}
+
+// MARK: - Ollama HTTP Client (Streaming + Keep-Alive Warmth)
+
+final class OllamaClient {
+    static let shared = OllamaClient()
+
+    private let session: URLSession
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 120
+        self.session = URLSession(configuration: config)
+    }
+
+    func fetchInstalledModels(baseURL: String) async throws -> [String] {
+        guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/tags") else {
+            throw OllamaError.unreachable(baseURL)
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw OllamaError.unreachable(baseURL)
+            }
+            let decoded = try JSONDecoder().decode(OllamaTagsResponse.self, from: data)
+            return decoded.models.map(\.name)
+        } catch let err as OllamaError {
+            throw err
+        } catch {
+            throw OllamaError.unreachable(baseURL)
+        }
+    }
+
+    /// Loads the selected local model into Apple Silicon memory with a 15-minute keep_alive
+    /// so the user's first AI question replies in milliseconds instead of waiting for a cold load.
+    func warmUp(baseURL: String, model: String) async {
+        guard !model.isEmpty,
+              let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/generate") else {
+            return
+        }
+        let payload: [String: Any] = [
+            "model": model,
+            "prompt": "",
+            "keep_alive": "15m"
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await session.data(for: req)
+    }
+
+    static func pickBestModel(from installed: [String], preferred: String) -> String? {
+        if !preferred.isEmpty, installed.contains(preferred) {
+            return preferred
+        }
+        let priorityPrefixes = [
+            "qwen3", "qwen2.5", "llama3.2", "llama3.1", "llama3.3",
+            "mistral", "gemma3", "gemma2", "phi4", "deepseek"
+        ]
+        for prefix in priorityPrefixes {
+            if let match = installed.first(where: { $0.lowercased().hasPrefix(prefix) }) {
+                return match
+            }
+        }
+        return installed.first
+    }
+
+    func chat(
+        baseURL: String,
+        model: String,
+        messages: [OllamaChatMessage],
+        tools: [[String: Any]]?
+    ) async throws -> OllamaChatMessage {
+        guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
+            throw OllamaError.unreachable(baseURL)
+        }
+
+        var payload: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "keep_alive": "15m",
+            "options": [
+                "temperature": 0.45,
+                "num_ctx": 4096
+            ]
+        ]
+
+        let msgData = try JSONEncoder().encode(messages)
+        if let msgObj = try JSONSerialization.jsonObject(with: msgData) as? [[String: Any]] {
+            payload["messages"] = msgObj
+        }
+        if let tools, !tools.isEmpty {
+            payload["tools"] = tools
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw OllamaError.unreachable(baseURL)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw OllamaError.apiError("Invalid response from Ollama.")
+        }
+
+        if http.statusCode == 400 {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if body.localizedCaseInsensitiveContains("does not support tools") {
+                throw OllamaError.toolsNotSupported
+            }
+            throw OllamaError.apiError(body.isEmpty ? "Ollama returned HTTP 400." : body)
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw OllamaError.apiError(body)
+        }
+
+        let decoded = try JSONDecoder().decode(OllamaChatResponse.self, from: data)
+        return decoded.message
+    }
+
+    /// Streams tokens from Ollama in real time so HUD captions appear instantly and TTS can speak sentence-by-sentence!
+    func chatStream(
+        baseURL: String,
+        model: String,
+        messages: [OllamaChatMessage],
+        onToken: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
+            throw OllamaError.unreachable(baseURL)
+        }
+
+        var payload: [String: Any] = [
+            "model": model,
+            "stream": true,
+            "keep_alive": "15m",
+            "options": [
+                "temperature": 0.45,
+                "num_ctx": 4096
+            ]
+        ]
+
+        let msgData = try JSONEncoder().encode(messages)
+        if let msgObj = try JSONSerialization.jsonObject(with: msgData) as? [[String: Any]] {
+            payload["messages"] = msgObj
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch {
+            throw OllamaError.unreachable(baseURL)
+        }
+
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw OllamaError.apiError("Ollama streaming returned an error.")
+        }
+
+        var fullRaw = ""
+        var visibleEmittedLength = 0
+        var insideThinkBlock = false
+        let decoder = JSONDecoder()
+
+        for try await line in bytes.lines {
+            guard !Task.isCancelled else { break }
+            guard let data = line.data(using: .utf8),
+                  let chunk = try? decoder.decode(OllamaStreamChunk.self, from: data) else {
+                continue
+            }
+            if let token = chunk.message?.content, !token.isEmpty {
+                fullRaw += token
+
+                // Filter <think>...</think> blocks from reasoning models (e.g. Qwen3 / DeepSeek) cleanly
+                if fullRaw.contains("<think>") && !fullRaw.contains("</think>") {
+                    insideThinkBlock = true
+                    continue
+                }
+                if insideThinkBlock && fullRaw.contains("</think>") {
+                    insideThinkBlock = false
+                }
+                guard !insideThinkBlock else { continue }
+
+                let sanitized = fullRaw.replacingOccurrences(
+                    of: #"<think>[\s\S]*?</think>"#,
+                    with: "",
+                    options: .regularExpression
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if sanitized.count > visibleEmittedLength {
+                    let deltaStart = sanitized.index(sanitized.startIndex, offsetBy: visibleEmittedLength)
+                    let delta = String(sanitized[deltaStart...])
+                    visibleEmittedLength = sanitized.count
+                    if !delta.isEmpty {
+                        await onToken(delta)
+                    }
+                }
+            }
+            if chunk.done == true {
+                break
+            }
+        }
+
+        let finalClean = fullRaw
+            .replacingOccurrences(of: #"<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalClean
+    }
+}

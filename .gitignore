@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+**/.DS_Store
+
+# SwiftPM & App Bundles
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+
+# Python Voice Engine virtual env & large ONNX model weights (downloaded via voice-engine/setup.sh)
+voice-engine/.venv/
+voice-engine/venv/
+voice-engine/models/
+voice-engine/__pycache__/
+**/__pycache__/
+*.pyc

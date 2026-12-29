@@ -1,0 +1,1224 @@
+import Foundation
+import AppKit
+
+struct BrainResponse {
+    let reply: String
+    let toolsUsed: [String]
+    let actionBadges: [String]
+    let snapshot: MacSystemSnapshot?
+    let usedOfflineFallback: Bool
+    let alreadyStreamedSpeech: Bool
+
+    init(
+        reply: String,
+        toolsUsed: [String] = [],
+        actionBadges: [String] = [],
+        snapshot: MacSystemSnapshot? = nil,
+        usedOfflineFallback: Bool = false,
+        alreadyStreamedSpeech: Bool = false
+    ) {
+        self.reply = reply
+        self.toolsUsed = toolsUsed
+        self.actionBadges = actionBadges
+        self.snapshot = snapshot
+        self.usedOfflineFallback = usedOfflineFallback
+        self.alreadyStreamedSpeech = alreadyStreamedSpeech
+    }
+}
+
+/// Sia's Hybrid Action-First + Context-Aware Streaming Local AI Brain:
+/// 1. Executes deterministic Mac actions & compound chains instantaneously (zero LLM wait, works even offline):
+///    Apps, Websites, YouTube auto-play, Timers/Reminders, Quick Notes, Screenshots, Media, Brightness,
+///    Volume, Dark Mode, Window Controls, Spotlight File Search, Folders/Files, Battery/Storage/Network, Instant Math.
+/// 2. Streams open-ended & clipboard/context-aware AI responses live from local Ollama with sentence-level TTS hooks!
+@MainActor
+final class SiaBrain: ObservableObject {
+    @Published var ollamaOnline: Bool = false
+    @Published var installedModels: [String] = []
+    @Published var activeModelName: String = ""
+    @Published var statusSummary: String = "Checking Ollama..."
+
+    private var history: [OllamaChatMessage] = []
+    private let maxHistoryMessages = 12
+    private var hasWarmedModel = false
+
+    private let settings = SiaSettings.shared
+    private let inspector = MacSystemInspector.shared
+    private let productivity = SiaProductivityStore.shared
+    private let client = OllamaClient.shared
+
+    private func buildSystemPrompt() -> String {
+        let now = inspector.currentDateTimeSummary()
+        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+        return """
+        You are Sia, a warm, sharp, effortless personal AI assistant living natively on the user's MacBook.
+        Current date and time: \(now).
+        User's currently focused app: \(frontApp).
+        Rules:
+        - Respond naturally, warmly, and concisely (usually 1 to 3 crisp sentences unless the user asks for detail), because your replies are spoken aloud in a natural human voice.
+        - Never use markdown syntax like **bold**, bullet points, headers, or backticks — write clean, natural spoken English.
+        - When given clipboard content or live Mac telemetry, address it directly and insightfully without filler.
+        - If you don't know real-time external news or live prices, say so briefly and honestly.
+        """
+    }
+
+    private let toolDefinitions: [[String: Any]] = [
+        [
+            "type": "function",
+            "function": [
+                "name": "create_folder",
+                "description": "Creates a new folder on the MacBook (defaults to Documents unless Desktop, Downloads, or full path is specified).",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "Folder name or relative path."],
+                        "location": ["type": "string", "description": "Optional base folder: Documents, Desktop, Downloads, Home."]
+                    ],
+                    "required": ["name"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "create_file",
+                "description": "Creates a new file on the MacBook with specified text content.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "File name."],
+                        "content": ["type": "string", "description": "File content."],
+                        "location": ["type": "string", "description": "Optional base folder: Documents, Desktop, Downloads."]
+                    ],
+                    "required": ["name", "content"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "open_in_browser",
+                "description": "Opens a website, opens YouTube, plays a video/song on YouTube, or searches Google in Chrome or another browser.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "browser": ["type": "string", "description": "Browser name, e.g., Google Chrome, Safari, Brave."],
+                        "url": ["type": "string", "description": "Website or URL to open."],
+                        "youtube_query": ["type": "string", "description": "Video or song to play on YouTube."],
+                        "auto_play_youtube": ["type": "boolean", "description": "True to directly play the top matching YouTube video."],
+                        "web_search": ["type": "string", "description": "Optional Google search query."]
+                    ],
+                    "required": []
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "open_application",
+                "description": "Opens or focuses a macOS application by name.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "app_name": ["type": "string", "description": "Application name."]
+                    ],
+                    "required": ["app_name"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "quit_application",
+                "description": "Gracefully closes a running macOS application.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "app_name": ["type": "string", "description": "Application name."]
+                    ],
+                    "required": ["app_name"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "set_timer",
+                "description": "Sets a countdown timer or reminder for a given number of seconds with an optional label.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "seconds": ["type": "number", "description": "Duration in seconds."],
+                        "label": ["type": "string", "description": "Optional label for the timer or reminder."]
+                    ],
+                    "required": ["seconds"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "save_note",
+                "description": "Saves a quick personal note to Sia's scratchpad.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "text": ["type": "string", "description": "The note text to remember."]
+                    ],
+                    "required": ["text"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "search_files",
+                "description": "Searches files on the user's MacBook using Spotlight.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "Filename keyword to search for."]
+                    ],
+                    "required": ["query"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "inspect_mac_tasks",
+                "description": "Inspects live running apps, CPU, RAM, battery, background processes, and local dev servers.",
+                "parameters": ["type": "object", "properties": [:], "required": []]
+            ]
+        ]
+    ]
+
+    // MARK: - Ollama Discovery & Warmup
+
+    func refreshOllamaStatus() async {
+        do {
+            let models = try await client.fetchInstalledModels(baseURL: settings.ollamaURL)
+            installedModels = models
+            ollamaOnline = true
+            if let best = OllamaClient.pickBestModel(from: models, preferred: settings.selectedModel) {
+                activeModelName = best
+                if settings.selectedModel.isEmpty {
+                    settings.selectedModel = best
+                }
+                statusSummary = "Ollama · \(best)"
+                if !hasWarmedModel {
+                    hasWarmedModel = true
+                    let baseURL = settings.ollamaURL
+                    Task.detached(priority: .utility) {
+                        await OllamaClient.shared.warmUp(baseURL: baseURL, model: best)
+                    }
+                }
+            } else {
+                activeModelName = ""
+                statusSummary = "Ollama running · No model pulled"
+            }
+        } catch {
+            ollamaOnline = false
+            installedModels = []
+            activeModelName = ""
+            statusSummary = "Native Mac Mode"
+        }
+    }
+
+    func resetConversation() {
+        history.removeAll()
+    }
+
+    // MARK: - Main Query Pipeline (Action-First + Streaming AI!)
+
+    func process(
+        userPrompt: String,
+        onStatusUpdate: @escaping (String) -> Void,
+        onPartialReply: ((String, [String], MacSystemSnapshot?) -> Void)? = nil,
+        onCompleteSentence: ((String) -> Void)? = nil
+    ) async -> BrainResponse {
+        onStatusUpdate("Thinking")
+
+        // STEP 1: Compound / Chained Action Check (e.g., "open Spotify and turn volume to 60")
+        if let chained = await tryCompoundMacActions(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+            appendToHistory(user: userPrompt, assistant: chained.reply)
+            return chained
+        }
+
+        // STEP 2: Single Deterministic Mac Action Router (Instant, 100% reliable!)
+        if let directAction = await tryDeterministicMacAction(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+            appendToHistory(user: userPrompt, assistant: directAction.reply)
+            return directAction
+        }
+
+        // STEP 3: Check Ollama status for conversational, clipboard, and analytical requests
+        if !ollamaOnline || activeModelName.isEmpty {
+            await refreshOllamaStatus()
+        }
+
+        // STEP 4: Genuine Mac System Telemetry Queries (tightly scoped — no false positives!)
+        if looksLikeSystemQuery(userPrompt) || looksLikeRecentWorkQuery(userPrompt) {
+            onStatusUpdate("Checking your Mac")
+            let snap = await Task.detached(priority: .userInitiated) {
+                MacSystemInspector.shared.captureSnapshot()
+            }.value
+
+            if ollamaOnline, !activeModelName.isEmpty {
+                let model = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName
+                activeModelName = model
+                let recent = looksLikeRecentWorkQuery(userPrompt) ? "\n\n" + inspector.listRecentWork(limit: 8) : ""
+                let enriched = "\(userPrompt)\n\nLive MacBook Telemetry:\n\(inspector.formatSnapshotForLLM(snap))\(recent)"
+                let messages = [OllamaChatMessage(role: "system", content: buildSystemPrompt())] + history + [
+                    OllamaChatMessage(role: "user", content: enriched)
+                ]
+                onStatusUpdate("Summarizing")
+                if let streamed = await streamOllamaReply(
+                    model: model,
+                    messages: messages,
+                    actionBadges: ["Mac Status"],
+                    snapshot: snap,
+                    onPartialReply: onPartialReply,
+                    onCompleteSentence: onCompleteSentence
+                ) {
+                    appendToHistory(user: userPrompt, assistant: streamed)
+                    return BrainResponse(
+                        reply: streamed,
+                        toolsUsed: ["inspect_mac_tasks"],
+                        actionBadges: ["Mac Status"],
+                        snapshot: snap,
+                        usedOfflineFallback: false,
+                        alreadyStreamedSpeech: onCompleteSentence != nil
+                    )
+                }
+            }
+
+            let nativeSummary = buildNativeSystemSummary(snap)
+            appendToHistory(user: userPrompt, assistant: nativeSummary)
+            return BrainResponse(
+                reply: nativeSummary,
+                toolsUsed: ["inspect_mac_tasks"],
+                actionBadges: ["Mac Status"],
+                snapshot: snap,
+                usedOfflineFallback: true
+            )
+        }
+
+        // STEP 5: Clipboard-Aware AI Requests ("summarize what I copied", "fix grammar in my clipboard")
+        var augmentedPrompt = userPrompt
+        var extraBadges: [String] = []
+        let wantsClipboardCopy = userPrompt.lowercased().contains("copy it") || userPrompt.lowercased().contains("put it in my clipboard")
+        if looksLikeClipboardQuery(userPrompt) {
+            if let clip = inspector.getClipboardText() {
+                let truncated = String(clip.prefix(3500))
+                augmentedPrompt = "\(userPrompt)\n\nUser's current macOS clipboard text:\n\"\"\"\n\(truncated)\n\"\"\""
+                extraBadges.append("Clipboard Read")
+                onStatusUpdate("Reading clipboard")
+            } else {
+                let msg = "Your clipboard is currently empty or doesn't contain text."
+                return BrainResponse(reply: msg, toolsUsed: ["clipboard"], actionBadges: ["Clipboard Empty"])
+            }
+        }
+
+        // STEP 6: Open-ended AI conversation via Local Ollama (with real-time streaming!)
+        guard ollamaOnline, !activeModelName.isEmpty else {
+            let msg = "I can open apps, play YouTube, set timers, take notes, capture screenshots, control volume or brightness, and check your Mac. Start Ollama with a local model anytime for open-ended AI conversation."
+            return BrainResponse(reply: msg, usedOfflineFallback: true)
+        }
+
+        let model = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName
+        activeModelName = model
+        let useNativeTools = extraBadges.isEmpty && supportsReliableToolCalling(modelName: model) && mightNeedTool(userPrompt)
+
+        var workingMessages: [OllamaChatMessage] = [
+            OllamaChatMessage(role: "system", content: buildSystemPrompt())
+        ] + history + [
+            OllamaChatMessage(role: "user", content: augmentedPrompt)
+        ]
+
+        // Fast streaming path for conversational & clipboard queries (instant first word + streaming TTS!)
+        if !useNativeTools {
+            if let streamed = await streamOllamaReply(
+                model: model,
+                messages: workingMessages,
+                actionBadges: extraBadges,
+                snapshot: nil,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            ) {
+                if wantsClipboardCopy {
+                    inspector.setClipboardText(streamed)
+                    extraBadges.append("Copied Result")
+                }
+                appendToHistory(user: userPrompt, assistant: streamed)
+                return BrainResponse(
+                    reply: streamed,
+                    toolsUsed: extraBadges.isEmpty ? [] : ["clipboard"],
+                    actionBadges: extraBadges,
+                    usedOfflineFallback: false,
+                    alreadyStreamedSpeech: onCompleteSentence != nil
+                )
+            }
+            ollamaOnline = false
+            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands still work anytime.", usedOfflineFallback: true)
+        }
+
+        // Tool-calling path for 7B+ models when prompt might invoke a tool
+        var toolsUsed: [String] = []
+        var capturedSnapshot: MacSystemSnapshot? = nil
+
+        do {
+            for _ in 0..<2 {
+                let assistantMsg = try await client.chat(
+                    baseURL: settings.ollamaURL,
+                    model: model,
+                    messages: workingMessages,
+                    tools: toolDefinitions
+                )
+                workingMessages.append(assistantMsg)
+
+                if let toolCalls = assistantMsg.toolCalls, !toolCalls.isEmpty {
+                    for call in toolCalls {
+                        let name = call.function.name
+                        let args = call.function.arguments ?? [:]
+                        toolsUsed.append(name)
+                        let result = await executeTool(
+                            name: name,
+                            args: args,
+                            onStatusUpdate: onStatusUpdate,
+                            capturedSnapshot: &capturedSnapshot
+                        )
+                        workingMessages.append(OllamaChatMessage(role: "tool", content: result))
+                    }
+                    onStatusUpdate("Finishing up")
+                } else {
+                    let reply = cleanReply(assistantMsg.content)
+                    appendToHistory(user: userPrompt, assistant: reply)
+                    return BrainResponse(reply: reply, toolsUsed: toolsUsed, actionBadges: extraBadges, snapshot: capturedSnapshot)
+                }
+            }
+
+            if let streamed = await streamOllamaReply(
+                model: model,
+                messages: workingMessages,
+                actionBadges: extraBadges,
+                snapshot: capturedSnapshot,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            ) {
+                appendToHistory(user: userPrompt, assistant: streamed)
+                return BrainResponse(
+                    reply: streamed,
+                    toolsUsed: toolsUsed,
+                    actionBadges: extraBadges,
+                    snapshot: capturedSnapshot,
+                    alreadyStreamedSpeech: onCompleteSentence != nil
+                )
+            }
+            return BrainResponse(reply: "Done.", toolsUsed: toolsUsed, snapshot: capturedSnapshot)
+        } catch OllamaError.toolsNotSupported {
+            if let streamed = await streamOllamaReply(
+                model: model,
+                messages: workingMessages,
+                actionBadges: extraBadges,
+                snapshot: nil,
+                onPartialReply: onPartialReply,
+                onCompleteSentence: onCompleteSentence
+            ) {
+                appendToHistory(user: userPrompt, assistant: streamed)
+                return BrainResponse(reply: streamed, alreadyStreamedSpeech: onCompleteSentence != nil)
+            }
+            return BrainResponse(reply: "I had trouble reaching Ollama just now. Please try again.", usedOfflineFallback: true)
+        } catch {
+            ollamaOnline = false
+            return BrainResponse(reply: "Ollama went offline for a moment — Mac commands still work anytime.", usedOfflineFallback: true)
+        }
+    }
+
+    // MARK: - Streaming Token & Sentence Pipeline
+
+    private func streamOllamaReply(
+        model: String,
+        messages: [OllamaChatMessage],
+        actionBadges: [String],
+        snapshot: MacSystemSnapshot?,
+        onPartialReply: ((String, [String], MacSystemSnapshot?) -> Void)?,
+        onCompleteSentence: ((String) -> Void)?
+    ) async -> String? {
+        var accumulated = ""
+        var sentenceBuffer = ""
+
+        do {
+            let final = try await client.chatStream(
+                baseURL: settings.ollamaURL,
+                model: model,
+                messages: messages
+            ) { delta in
+                await MainActor.run {
+                    accumulated += delta
+                    sentenceBuffer += delta
+                    onPartialReply?(accumulated, actionBadges, snapshot)
+
+                    if let onCompleteSentence {
+                        // Emit complete sentences to Kokoro-82M as soon as sentence punctuation arrives!
+                        while let splitIdx = Self.findSentenceBoundary(in: sentenceBuffer) {
+                            let sentence = String(sentenceBuffer[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            sentenceBuffer = String(sentenceBuffer[splitIdx...]).trimmingCharacters(in: .whitespaces)
+                            if sentence.count >= 4 {
+                                onCompleteSentence(sentence)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Flush any trailing fragment to TTS
+            let tail = sentenceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty, let onCompleteSentence {
+                onCompleteSentence(tail)
+            }
+
+            let cleaned = cleanReply(final.isEmpty ? accumulated : final)
+            return cleaned
+        } catch {
+            return nil
+        }
+    }
+
+    private static func findSentenceBoundary(in buffer: String) -> String.Index? {
+        // Require at least 24 chars so abbreviations like "Dr." or "U.S." don't fragment awkwardly
+        guard buffer.count >= 24 else { return nil }
+        let pattern = #"[.!?](?:\s+|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let searchRange = NSRange(buffer.startIndex..., in: buffer)
+        guard let match = regex.firstMatch(in: buffer, range: searchRange),
+              let range = Range(match.range, in: buffer) else {
+            return nil
+        }
+        return range.upperBound
+    }
+
+    private func supportsReliableToolCalling(modelName: String) -> Bool {
+        let lower = modelName.lowercased()
+        let tinyIndicators = ["0.5b", "1b", "1.5b", "1.7b", "2b", "3b", ":mini", ":tiny"]
+        return !tinyIndicators.contains(where: { lower.contains($0) })
+    }
+
+    private func mightNeedTool(_ prompt: String) -> Bool {
+        let lower = prompt.lowercased()
+        let hints = ["open", "create", "folder", "file", "play", "timer", "remind", "note", "close", "quit", "find", "search"]
+        return hints.contains(where: { lower.contains($0) })
+    }
+
+    // MARK: - Compound / Multi-Step Command Chaining
+
+    private func tryCompoundMacActions(
+        prompt: String,
+        onStatusUpdate: @escaping (String) -> Void
+    ) async -> BrainResponse? {
+        let lower = prompt.lowercased()
+        // Never split single compound browser/YouTube or file-writing commands
+        if lower.contains("youtube") || lower.contains("saying") || lower.contains("with content") || lower.contains("note down") {
+            return nil
+        }
+
+        let separators = [" and then ", " then ", " and "]
+        for sep in separators {
+            guard lower.contains(sep) else { continue }
+            let parts = prompt.components(separatedBy: sep)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard parts.count == 2 else { continue }
+
+            // Only treat as compound command if BOTH halves look like clear Mac commands
+            let p1 = stripConversationalLeadIn(parts[0]).lowercased()
+            let p2 = stripConversationalLeadIn(parts[1]).lowercased()
+            guard looksLikeActionClause(p1) && looksLikeActionClause(p2) else { continue }
+
+            if let r1 = await tryDeterministicMacAction(prompt: parts[0], onStatusUpdate: onStatusUpdate),
+               let r2 = await tryDeterministicMacAction(prompt: parts[1], onStatusUpdate: onStatusUpdate) {
+                let combinedReply = "\(r1.reply) \(r2.reply)"
+                return BrainResponse(
+                    reply: combinedReply,
+                    toolsUsed: r1.toolsUsed + r2.toolsUsed,
+                    actionBadges: r1.actionBadges + r2.actionBadges
+                )
+            }
+        }
+        return nil
+    }
+
+    private func looksLikeActionClause(_ lower: String) -> Bool {
+        let starters = [
+            "open ", "close ", "quit ", "mute", "unmute", "volume", "turn ", "set ",
+            "brightness", "dark mode", "light mode", "toggle ", "pause", "play ",
+            "next ", "previous ", "screenshot", "take a screenshot", "create ", "make ",
+            "remind ", "timer", "note ", "minimize", "show desktop", "lock ", "empty trash"
+        ]
+        return starters.contains(where: { lower.hasPrefix($0) })
+    }
+
+    // MARK: - Deterministic Mac Action Router (Handles Natural Polite Phrasing!)
+
+    func tryDeterministicMacAction(
+        prompt: String,
+        onStatusUpdate: @escaping (String) -> Void
+    ) async -> BrainResponse? {
+        let stripped = stripConversationalLeadIn(prompt)
+        let lower = stripped.lowercased()
+
+        // 1. Timers & Reminders ("set a timer for 5 minutes", "remind me in 10 minutes to stretch")
+        if let timerResp = handleTimerAction(stripped: stripped, lower: lower, onStatusUpdate: onStatusUpdate) {
+            return timerResp
+        }
+
+        // 2. Quick Voice Notes ("note down ...", "add to my notes ...", "read my notes", "clear my notes")
+        if let noteResp = handleNotesAction(stripped: stripped, lower: lower, onStatusUpdate: onStatusUpdate) {
+            return noteResp
+        }
+
+        // 3. Instant Math & Unit Conversion ("what's 18% of 450", "convert 50 km to miles", "245 times 18")
+        if let mathReply = inspector.evaluateQuickMathOrConversion(stripped) {
+            return BrainResponse(reply: mathReply, toolsUsed: ["calculator"], actionBadges: ["Calculated"])
+        }
+
+        // 4. Screenshot ("take a screenshot", "capture my screen")
+        if lower.contains("screenshot") || lower.contains("screen shot") || lower.contains("capture screen") || lower.contains("capture my screen") {
+            onStatusUpdate("Capturing screen")
+            let res = inspector.takeScreenshot()
+            return BrainResponse(reply: res, toolsUsed: ["screenshot"], actionBadges: ["Screenshot Saved"])
+        }
+
+        // 5. Media Controls (Spotify / Apple Music / Chrome video)
+        if lower == "pause" || lower == "pause music" || lower == "pause song" || lower == "pause playback" || lower == "pause video" || lower == "stop music" {
+            let res = inspector.controlMedia(action: "pause")
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Paused"])
+        }
+        if lower == "play music" || lower == "resume music" || lower == "resume playback" || lower == "resume song" || lower == "unpause" {
+            let res = inspector.controlMedia(action: "play")
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Playing"])
+        }
+        if lower.contains("next track") || lower.contains("next song") || lower.contains("skip song") || lower.contains("skip track") {
+            let res = inspector.controlMedia(action: "next")
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Next Track"])
+        }
+        if lower.contains("previous track") || lower.contains("previous song") || lower.contains("last song") {
+            let res = inspector.controlMedia(action: "previous")
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Previous Track"])
+        }
+
+        // 6. Brightness Controls
+        if lower.contains("brightness") || lower.contains("brighter") || lower.contains("dim screen") || lower.contains("dim the screen") || lower.contains("dim display") {
+            if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("dim") {
+                let res = inspector.controlBrightness(direction: "down")
+                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Down"])
+            } else {
+                let res = inspector.controlBrightness(direction: "up")
+                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Up"])
+            }
+        }
+
+        // 7. Window & Power Controls
+        if lower.contains("minimize window") || lower == "minimize" || lower.contains("minimize this") {
+            let res = inspector.controlWindowOrSystem(action: "minimize_window")
+            return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"])
+        }
+        if lower.contains("show desktop") || lower.contains("hide all windows") || lower.contains("clear my screen") {
+            let res = inspector.controlWindowOrSystem(action: "show_desktop")
+            return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Desktop"])
+        }
+        if lower.contains("lock screen") || lower.contains("lock my mac") || lower.contains("lock my laptop") {
+            let res = inspector.controlWindowOrSystem(action: "lock_screen")
+            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Screen Locked"])
+        }
+        if lower.contains("sleep display") || lower.contains("turn off screen") || lower.contains("turn off the screen") {
+            let res = inspector.controlWindowOrSystem(action: "sleep_display")
+            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Display Sleep"])
+        }
+        if lower.contains("empty trash") || lower.contains("empty the trash") || lower.contains("clear trash") {
+            let res = inspector.controlWindowOrSystem(action: "empty_trash")
+            return BrainResponse(reply: res, toolsUsed: ["system_control"], actionBadges: ["Trash Emptied"])
+        }
+
+        // 8. Quick Hardware Queries (Instant, zero-overhead!)
+        if (lower.contains("battery") || lower.contains("charge level")) && !lower.contains("running") && !lower.contains("tasks") {
+            let res = inspector.quickBatterySummary()
+            return BrainResponse(reply: res, toolsUsed: ["battery"], actionBadges: ["Battery"])
+        }
+        if (lower.contains("disk space") || lower.contains("storage left") || lower.contains("much storage") || lower.contains("free space")) && !lower.contains("running") {
+            let res = inspector.quickStorageSummary()
+            return BrainResponse(reply: res, toolsUsed: ["storage"], actionBadges: ["Storage"])
+        }
+        if lower.contains("ip address") || lower.contains("my ip") {
+            let res = inspector.quickNetworkSummary()
+            return BrainResponse(reply: res, toolsUsed: ["network"], actionBadges: ["Network"])
+        }
+
+        // 9. Spotlight File Search ("find file resume", "search my mac for invoice", "locate report")
+        if let fileQuery = extractFileSearchQuery(from: stripped) {
+            onStatusUpdate("Searching files")
+            let openFirst = lower.hasPrefix("open file ") || lower.hasPrefix("open the file ")
+            let res = inspector.searchFilesSpotlight(query: fileQuery, openFirst: openFirst)
+            return BrainResponse(reply: res, toolsUsed: ["search_files"], actionBadges: ["Spotlight Search"])
+        }
+
+        // 10. Create a folder ("create a folder called Projects in Documents")
+        if (lower.contains("create") || lower.contains("make") || lower.contains("new ")) && lower.contains("folder") {
+            let location = detectLocation(in: lower)
+            let folderName = extractEntityName(from: stripped, kind: .folder) ?? defaultTimestampName(prefix: "New Folder")
+            onStatusUpdate("Creating \(folderName)")
+            let res = inspector.createFolder(nameOrPath: folderName, inLocation: location, revealInFinder: true)
+            return BrainResponse(reply: res, toolsUsed: ["create_folder"], actionBadges: ["Folder · \(folderName)"])
+        }
+
+        // 11. Create a file or document ("create a file called todo.txt on Desktop saying ...")
+        if (lower.contains("create") || lower.contains("make") || lower.contains("write")) &&
+            (lower.contains("file") || lower.contains("text document")) &&
+            !lower.contains("folder") {
+            let location = detectLocation(in: lower)
+            let fileName = extractEntityName(from: stripped, kind: .file) ?? "Sia Note.txt"
+            let content = extractFileContent(from: stripped)
+            onStatusUpdate("Creating \(fileName)")
+            let res = inspector.createFile(nameOrPath: fileName, content: content, inLocation: location, openAfter: true)
+            return BrainResponse(reply: res, toolsUsed: ["create_file"], actionBadges: ["File · \(fileName)"])
+        }
+
+        // 12. YouTube & Browser playback ("open Google Chrome and play ... on YouTube" / "play ... on YouTube")
+        let browser = detectBrowser(in: lower)
+        if lower.contains("youtube") || (lower.contains("play ") && (lower.contains("video") || lower.contains("song") || browser != nil)) {
+            let ytQuery = extractYouTubeQuery(from: stripped)
+            let targetBrowser = browser ?? "Google Chrome"
+            if let ytQuery, !ytQuery.isEmpty {
+                onStatusUpdate("Playing on YouTube")
+                let res = await inspector.openInBrowser(
+                    browserName: targetBrowser,
+                    url: nil,
+                    youtubeQuery: ytQuery,
+                    autoPlayYouTube: true,
+                    webSearch: nil
+                )
+                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["YouTube · \(targetBrowser)"])
+            } else {
+                onStatusUpdate("Opening YouTube")
+                let res = await inspector.openInBrowser(
+                    browserName: targetBrowser,
+                    url: "https://www.youtube.com",
+                    youtubeQuery: nil,
+                    autoPlayYouTube: false,
+                    webSearch: nil
+                )
+                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["YouTube"])
+            }
+        }
+
+        // 13. Web search in Chrome/Safari ("search for X in Chrome" / "google X")
+        if lower.hasPrefix("search ") || lower.hasPrefix("google ") || (browser != nil && lower.contains("search ")) {
+            let query = stripped
+                .replacingOccurrences(of: #"(?i)^.*?(search for|search|google)\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)\s+(in|on)\s+(google chrome|chrome|safari|arc|brave|google)$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            if !query.isEmpty {
+                let targetBrowser = browser ?? "Google Chrome"
+                onStatusUpdate("Searching in \(targetBrowser)")
+                let res = await inspector.openInBrowser(browserName: targetBrowser, webSearch: query)
+                return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Web Search"])
+            }
+        }
+
+        // 14. Open explicit URL or domain ("open github.com", "go to notion.so", "open https://...")
+        if let domainURL = extractExplicitURLOrDomain(from: stripped), (lower.contains("open ") || lower.contains("go to ") || lower.contains("visit ")) {
+            let targetBrowser = browser ?? "Google Chrome"
+            onStatusUpdate("Opening \(domainURL)")
+            let res = await inspector.openInBrowser(browserName: targetBrowser, url: domainURL)
+            return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(domainURL)"])
+        }
+
+        // 15. Open a known website in Chrome/Safari
+        let knownSites = ["gmail", "github", "netflix", "chatgpt", "claude", "perplexity", "instagram", "linkedin", "reddit", "twitter", "wikipedia", "amazon"]
+        if (lower.contains("open ") || lower.contains("go to ")) && !lower.contains("desktop"),
+           let site = knownSites.first(where: { lower.contains($0) }) {
+            if site == "chatgpt" && browser == nil && inspector.findApplicationURL(matching: "ChatGPT") != nil {
+                onStatusUpdate("Opening ChatGPT")
+                let res = await inspector.openApplication(named: "ChatGPT")
+                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened ChatGPT"])
+            }
+            if site == "claude" && browser == nil && inspector.findApplicationURL(matching: "Claude") != nil {
+                onStatusUpdate("Opening Claude")
+                let res = await inspector.openApplication(named: "Claude")
+                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened Claude"])
+            }
+            let targetBrowser = browser ?? "Google Chrome"
+            onStatusUpdate("Opening \(site)")
+            let res = await inspector.openInBrowser(browserName: targetBrowser, url: site)
+            return BrainResponse(reply: res, toolsUsed: ["open_in_browser"], actionBadges: ["Opened \(site.capitalized)"])
+        }
+
+        // 16. Close / quit app
+        if let targetApp = extractAppTarget(from: stripped, verbs: ["close", "quit", "exit", "kill"]) {
+            onStatusUpdate("Closing \(targetApp)")
+            let res = inspector.quitApplication(named: targetApp)
+            return BrainResponse(reply: res, toolsUsed: ["quit_application"], actionBadges: ["Closed \(targetApp)"])
+        }
+
+        // 17. Open standard Finder folder OR launch/focus ANY installed app
+        if let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
+            let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
+            if let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
+                return BrainResponse(reply: folderRes, toolsUsed: ["open_folder"], actionBadges: ["Finder · \(cleanedTarget.capitalized)"])
+            }
+            if !target.lowercased().hasPrefix("the file") {
+                onStatusUpdate("Opening \(target)")
+                let res = await inspector.openApplication(named: target)
+                return BrainResponse(reply: res, toolsUsed: ["open_application"], actionBadges: ["Opened \(target)"])
+            }
+        }
+
+        // 18. System settings (Volume, Mute, Dark Mode)
+        if lower.contains("dark mode") || lower.contains("light mode") {
+            let res = inspector.controlSetting(action: "toggle_dark_mode", value: nil)
+            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Appearance Toggled"])
+        }
+        if lower.contains("mute") && !lower.contains("unmute") {
+            let res = inspector.controlSetting(action: "mute", value: nil)
+            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Muted"])
+        }
+        if lower.contains("unmute") {
+            let res = inspector.controlSetting(action: "unmute", value: nil)
+            return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"])
+        }
+        if lower.contains("volume") {
+            if let pct = extractNumber(from: lower) {
+                let res = inspector.controlSetting(action: "set_volume", value: "\(pct)")
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"])
+            } else if lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") {
+                let res = inspector.controlSetting(action: "volume_up", value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Up"])
+            } else if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("quieter") {
+                let res = inspector.controlSetting(action: "volume_down", value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Down"])
+            }
+        }
+
+        // 19. Exact time & date
+        if lower.contains("what time") || lower.contains("what's the time") || lower.contains("current time") || lower.contains("what date") || lower.contains("what day is") {
+            let dt = inspector.currentDateTimeSummary()
+            return BrainResponse(reply: "It's \(dt).", toolsUsed: ["get_current_datetime"], actionBadges: ["Date & Time"])
+        }
+
+        return nil
+    }
+
+    // MARK: - Timers & Notes Handlers
+
+    private func handleTimerAction(stripped: String, lower: String, onStatusUpdate: @escaping (String) -> Void) -> BrainResponse? {
+        if (lower.contains("cancel") || lower.contains("stop") || lower.contains("delete") || lower.contains("clear")) && lower.contains("timer") {
+            let res = productivity.cancelTimers(matching: nil)
+            return BrainResponse(reply: res, toolsUsed: ["cancel_timer"], actionBadges: ["Timer Cancelled"])
+        }
+
+        if (lower.contains("how much time") || lower.contains("time left") || lower.contains("check timer") || lower.contains("my timers") || lower.contains("active timers")) && lower.contains("timer") {
+            let res = productivity.timerStatusSummary()
+            return BrainResponse(reply: res, toolsUsed: ["timer_status"], actionBadges: ["Timers"])
+        }
+
+        if lower.contains("timer") || lower.contains("remind me in") || lower.contains("alarm in") {
+            if let parsed = parseTimerDurationAndLabel(from: stripped) {
+                onStatusUpdate("Setting timer")
+                let item = productivity.addTimer(durationSeconds: parsed.seconds, label: parsed.label)
+                let spoke = SiaProductivityStore.spokenDuration(parsed.seconds)
+                let reply = item.label.lowercased() == "timer"
+                    ? "Timer set for \(spoke)."
+                    : "Got it, I'll remind you to \(item.label) in \(spoke)."
+                return BrainResponse(
+                    reply: reply,
+                    toolsUsed: ["set_timer"],
+                    actionBadges: ["Timer · \(item.formattedRemaining)"]
+                )
+            }
+        }
+        return nil
+    }
+
+    private func handleNotesAction(stripped: String, lower: String, onStatusUpdate: @escaping (String) -> Void) -> BrainResponse? {
+        if lower.contains("clear my notes") || lower.contains("delete all notes") || lower.contains("erase my notes") {
+            let res = productivity.clearNotes()
+            return BrainResponse(reply: res, toolsUsed: ["clear_notes"], actionBadges: ["Notes Cleared"])
+        }
+
+        if lower == "read my notes" || lower == "show my notes" || lower == "what are my notes" || lower.contains("list my notes") {
+            let res = productivity.listNotesSummary()
+            return BrainResponse(reply: res, toolsUsed: ["read_notes"], actionBadges: ["Sia Notes"])
+        }
+
+        let notePrefixes = [
+            "note down ", "take a note ", "take a note that ", "add a note ",
+            "add to my notes ", "save a note ", "remember that ", "jot down "
+        ]
+        for prefix in notePrefixes {
+            if lower.hasPrefix(prefix) {
+                let text = String(stripped.dropFirst(prefix.count))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,")))
+                if !text.isEmpty {
+                    onStatusUpdate("Saving note")
+                    let res = productivity.addNote(text)
+                    return BrainResponse(reply: res, toolsUsed: ["save_note"], actionBadges: ["Note Saved"])
+                }
+            }
+        }
+        return nil
+    }
+
+    private func parseTimerDurationAndLabel(from prompt: String) -> (seconds: TimeInterval, label: String)? {
+        let lower = prompt.lowercased()
+            .replacingOccurrences(of: "half an hour", with: "30 minutes")
+            .replacingOccurrences(of: "half hour", with: "30 minutes")
+            .replacingOccurrences(of: "a minute", with: "1 minute")
+            .replacingOccurrences(of: "an hour", with: "1 hour")
+
+        let unitPattern = #"(\d+(?:\.\d+)?)\s*(hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)"#
+        guard let regex = try? NSRegularExpression(pattern: unitPattern) else { return nil }
+        let matches = regex.matches(in: lower, range: NSRange(lower.startIndex..., in: lower))
+        guard !matches.isEmpty else { return nil }
+
+        var totalSeconds: TimeInterval = 0
+        for m in matches {
+            guard let numRange = Range(m.range(at: 1), in: lower),
+                  let unitRange = Range(m.range(at: 2), in: lower),
+                  let val = Double(lower[numRange]) else { continue }
+            let unit = String(lower[unitRange])
+            if unit.hasPrefix("h") {
+                totalSeconds += val * 3600
+            } else if unit.hasPrefix("m") {
+                totalSeconds += val * 60
+            } else {
+                totalSeconds += val
+            }
+        }
+
+        guard totalSeconds >= 1 else { return nil }
+
+        // Extract optional reminder label ("remind me in 5 minutes to stretch" / "set a 10 minute coffee timer")
+        var label = "Timer"
+        let labelPatterns = [
+            #"(?i)\bto\s+(.+)$"#,
+            #"(?i)\bfor\s+(?!\d)(.+?)(?:\s+timer)?$"#,
+            #"(?i)\bcalled\s+(.+)$"#
+        ]
+        for pat in labelPatterns {
+            if let lRegex = try? NSRegularExpression(pattern: pat),
+               let m = lRegex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+               let r = Range(m.range(at: 1), in: prompt) {
+                let candidate = String(prompt[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !candidate.isEmpty && candidate.lowercased() != "timer" && candidate.range(of: #"^\d"#, options: .regularExpression) == nil {
+                    label = candidate
+                    break
+                }
+            }
+        }
+
+        return (totalSeconds, label)
+    }
+
+    // MARK: - Tool Dispatcher (For 7B+ Ollama Tool Calling)
+
+    private func executeTool(
+        name: String,
+        args: [String: JSONValue],
+        onStatusUpdate: @escaping (String) -> Void,
+        capturedSnapshot: inout MacSystemSnapshot?
+    ) async -> String {
+        switch name {
+        case "create_folder":
+            let folderName = args["name"]?.stringValue ?? "New Folder"
+            let loc = args["location"]?.stringValue ?? "Documents"
+            onStatusUpdate("Creating \(folderName)")
+            return inspector.createFolder(nameOrPath: folderName, inLocation: loc, revealInFinder: true)
+
+        case "create_file":
+            let fileName = args["name"]?.stringValue ?? "Sia Note.txt"
+            let content = args["content"]?.stringValue ?? ""
+            let loc = args["location"]?.stringValue ?? "Documents"
+            onStatusUpdate("Creating \(fileName)")
+            return inspector.createFile(nameOrPath: fileName, content: content, inLocation: loc, openAfter: true)
+
+        case "open_in_browser":
+            let browser = args["browser"]?.stringValue ?? "Google Chrome"
+            let url = args["url"]?.stringValue
+            let ytQuery = args["youtube_query"]?.stringValue
+            let autoPlay = (args["auto_play_youtube"]?.stringValue ?? "true").lowercased() != "false"
+            let search = args["web_search"]?.stringValue
+            onStatusUpdate("Opening \(browser)")
+            return await inspector.openInBrowser(
+                browserName: browser,
+                url: url,
+                youtubeQuery: ytQuery,
+                autoPlayYouTube: autoPlay,
+                webSearch: search
+            )
+
+        case "open_application":
+            let app = args["app_name"]?.stringValue ?? ""
+            onStatusUpdate("Opening \(app)")
+            return await inspector.openApplication(named: app)
+
+        case "quit_application":
+            let app = args["app_name"]?.stringValue ?? ""
+            onStatusUpdate("Closing \(app)")
+            return inspector.quitApplication(named: app)
+
+        case "set_timer":
+            let secs = Double(args["seconds"]?.stringValue ?? "60") ?? 60
+            let label = args["label"]?.stringValue ?? "Timer"
+            onStatusUpdate("Setting timer")
+            let item = productivity.addTimer(durationSeconds: secs, label: label)
+            return "Set \(item.label) for \(SiaProductivityStore.spokenDuration(secs))."
+
+        case "save_note":
+            let text = args["text"]?.stringValue ?? ""
+            onStatusUpdate("Saving note")
+            return productivity.addNote(text)
+
+        case "search_files":
+            let q = args["query"]?.stringValue ?? ""
+            onStatusUpdate("Searching files")
+            return inspector.searchFilesSpotlight(query: q, openFirst: false)
+
+        case "inspect_mac_tasks":
+            onStatusUpdate("Checking your Mac")
+            let snap = await Task.detached(priority: .userInitiated) {
+                MacSystemInspector.shared.captureSnapshot()
+            }.value
+            capturedSnapshot = snap
+            return inspector.formatSnapshotForLLM(snap)
+
+        default:
+            return "Unknown tool \(name)."
+        }
+    }
+
+    // MARK: - Natural Language Parsing Helpers
+
+    private enum EntityKind { case folder, file }
+
+    private func stripConversationalLeadIn(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let leadInRegex = #"(?i)^(?:hey\s+sia|hi\s+sia|ok\s+sia|okay\s+sia|sia|please|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|go\s+ahead\s+and|just|help\s+me)\b[\s,]*"#
+        for _ in 0..<4 {
+            let next = s.replacingOccurrences(of: leadInRegex, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
+            if next == s { break }
+            s = next
+        }
+        return s
+    }
+
+    private func extractAppTarget(from stripped: String, verbs: [String]) -> String? {
+        let verbGroup = verbs.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = "(?i)^(?:\(verbGroup))\\s+(.+)$"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
+              let range = Range(match.range(at: 1), in: stripped) else {
+            return nil
+        }
+
+        let target = String(stripped[range])
+            .replacingOccurrences(of: #"(?i)\s+(for me|please|right now|now|on my mac|on my laptop)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+
+        return target.isEmpty ? nil : target
+    }
+
+    private func extractFileSearchQuery(from stripped: String) -> String? {
+        let patterns = [
+            #"(?i)^(?:find|locate)\s+(?:the\s+|my\s+)?(?:file|document|pdf)\s+(?:called\s+|named\s+)?(.+)$"#,
+            #"(?i)^search\s+(?:my\s+)?(?:mac|laptop|files|spotlight)\s+for\s+(.+)$"#,
+            #"(?i)^open\s+(?:the\s+)?file\s+(?:called\s+|named\s+)?(.+)$"#
+        ]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let m = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
+               let r = Range(m.range(at: 1), in: stripped) {
+                let q = String(stripped[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !q.isEmpty { return q }
+            }
+        }
+        return nil
+    }
+
+    private func extractExplicitURLOrDomain(from text: String) -> String? {
+        let pattern = #"(?i)\b((?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|ai|dev|app|co|so|edu|gov|gg|me)(?:/[^\s]*)?)\b"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let r = Range(m.range(at: 1), in: text) {
+            return String(text[r])
+        }
+        return nil
+    }
+
+    private func detectLocation(in lower: String) -> String {
+        if lower.contains("desktop") { return "Desktop" }
+        if lower.contains("download") { return "Downloads" }
+        if lower.contains("home") { return "Home" }
+        return "Documents"
+    }
+
+    private func detectBrowser(in lower: String) -> String? {
+        if lower.contains("chrome") { return "Google Chrome" }
+        if lower.contains("safari") { return "Safari" }
+        if lower.contains("arc") { return "Arc" }
+        if lower.contains("brave") { return "Brave Browser" }
+        if lower.contains("firefox") { return "Firefox" }
+        return nil
+    }
+
+    private func extractEntityName(from prompt: String, kind: EntityKind) -> String? {
+        let keyword = (kind == .folder) ? "folder" : "(?:file|note|document)"
+        let patterns = [
+            #"(?i)(?:called|named)\s+["']?([^"']+?)["']?(?:\s+(?:in|on|inside|at|with|saying)\b|$)"#,
+            "(?i)\(keyword)\\s+(?:called\\s+|named\\s+)?[\"']?([^\"']+?)[\"']?(?:\\s+(?:in|on|inside|at|with|saying)\\b|$)"
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+               let range = Range(match.range(at: 1), in: prompt) {
+                var candidate = String(prompt[range])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                for filler in ["my ", "the ", "a ", "an ", "new "] {
+                    if candidate.lowercased().hasPrefix(filler) {
+                        candidate = String(candidate.dropFirst(filler.count))
+                    }
+                }
+                let blocked = ["documents", "my documents", "desktop", "my desktop", "downloads", "my laptop", "for me", ""]
+                if !blocked.contains(candidate.lowercased()) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractFileContent(from prompt: String) -> String {
+        let pattern = #"(?i)(?:with content|saying|containing|with text|that says)\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+           let range = Range(match.range(at: 1), in: prompt) {
+            return String(prompt[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private func extractYouTubeQuery(from prompt: String) -> String? {
+        let patterns = [
+            #"(?i)play\s+(?:the\s+)?(?:video\s+|song\s+)?(.+?)(?:\s+on\s+youtube|\s+in\s+(?:google\s+)?chrome|\s+in\s+safari|\s+video|\s*$)"#,
+            #"(?i)search\s+(?:for\s+)?(.+?)\s+on\s+youtube"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+               let range = Range(match.range(at: 1), in: prompt) {
+                let candidate = String(prompt[range])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                let generic = ["youtube", "that video", "a video", "video", "music", "it", ""]
+                if !generic.contains(candidate.lowercased()) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractNumber(from text: String) -> Int? {
+        let pattern = #"\b(\d{1,3})\b"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let range = Range(match.range(at: 1), in: text) {
+            return Int(text[range])
+        }
+        return nil
+    }
+
+    private func defaultTimestampName(prefix: String) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "MMM-dd-HHmm"
+        return "\(prefix) \(df.string(from: Date()))"
+    }
+
+    private func buildNativeSystemSummary(_ snap: MacSystemSnapshot) -> String {
+        let topApps = snap.runningApps.prefix(4).map(\.name).joined(separator: ", ")
+        let heavyDev = snap.topProcesses.filter { $0.category == "Dev/Background" }.prefix(3).map(\.name)
+        var speech = "You have \(snap.runningApps.count) apps open right now, focused on \(snap.frontmostApp)"
+        if !snap.activeWindowTitle.isEmpty {
+            speech += " showing \(snap.activeWindowTitle)"
+        }
+        speech += ". Your main open apps are \(topApps), with CPU around \(Int(snap.cpuUsagePercent)) percent and \(String(format: "%.1f", snap.memoryUsedGB)) of \(Int(snap.memoryTotalGB)) gigabytes of memory used"
+        if let batt = snap.batteryPercent {
+            speech += ", and battery at \(batt) percent"
+        }
+        speech += "."
+        if !heavyDev.isEmpty {
+            speech += " In the background, \(heavyDev.joined(separator: ", ")) \(heavyDev.count == 1 ? "is" : "are") active."
+        }
+        if !snap.devServers.isEmpty {
+            let ports = snap.devServers.prefix(3).map { "\($0.processName) on port \($0.port)" }.joined(separator: ", ")
+            speech += " Local servers running include \(ports)."
+        }
+        return speech
+    }
+
+    /// Tightly scoped Mac telemetry classifier — avoids hijacking general knowledge questions
+    /// like "who is running for president" or "how to make mac and cheese".
+    private func looksLikeSystemQuery(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let directPhrases = [
+            "running on my", "open on my", "going on my", "happening on my",
+            "tasks are running", "apps are running", "apps are open", "running apps",
+            "background tasks", "background processes", "local servers", "listening ports",
+            "dev servers", "system status", "mac status", "laptop status", "my macbook",
+            "cpu usage", "ram usage", "memory usage", "memory pressure", "top processes",
+            "check my mac", "inspect my mac", "what's running", "whats running",
+            "how is my mac", "how's my mac", "how is my laptop", "how's my laptop"
+        ]
+        if directPhrases.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let hasMachineRef = lower.contains("my mac") || lower.contains("my laptop") || lower.contains("this mac") || lower.contains("my computer")
+        let hasMetric = lower.contains("cpu") || lower.contains("ram") || lower.contains("memory") || lower.contains("process") || lower.contains("task") || lower.contains("server") || lower.contains("port")
+        return hasMachineRef && hasMetric
+    }
+
+    private func looksLikeRecentWorkQuery(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let phrases = [
+            "my recent files", "recent files", "recent documents",
+            "what was i working on", "what am i working on", "my recent projects"
+        ]
+        return phrases.contains(where: { lower.contains($0) })
+    }
+
+    private func looksLikeClipboardQuery(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let phrases = [
+            "clipboard", "what i copied", "what i just copied", "copied text",
+            "fix grammar in this", "proofread this", "summarize what i copied",
+            "translate what i copied", "explain what i copied", "rewrite what i copied"
+        ]
+        return phrases.contains(where: { lower.contains($0) })
+    }
+
+    private func cleanReply(_ text: String) -> String {
+        let stripped = text.replacingOccurrences(
+            of: #"<think>[\s\S]*?</think>"#,
+            with: "",
+            options: .regularExpression
+        )
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Done." : trimmed
+    }
+
+    private func appendToHistory(user: String, assistant: String) {
+        history.append(OllamaChatMessage(role: "user", content: user))
+        history.append(OllamaChatMessage(role: "assistant", content: assistant))
+        if history.count > maxHistoryMessages {
+            history.removeFirst(history.count - maxHistoryMessages)
+        }
+    }
+}
