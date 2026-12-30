@@ -444,15 +444,18 @@ enum SiaIntentParsers {
             return false
         }
 
-        // 1. Direct GUI interaction verbs (clicking buttons/links, typing into apps, scrolling, shortcuts, switching tabs)
+        // 1. Direct GUI interaction verbs (clicking buttons/links, typing into apps, scrolling, shortcuts, natural browser tab/page commands)
         let guiPatterns = [
             #"(?i)\b(?:click|tap|press|hit)\s+(?:on\s+)?(?:the\s+)?[a-z0-9\"']+"#,
             #"(?i)\b(?:type|enter|fill\s+in|fill\s+out)\s+.+"#,
             #"(?i)\b(?:scroll\s+(?:up|down|left|right|to\s+top|to\s+bottom)|page\s+(?:up|down))\b"#,
+            #"(?i)\b(?:open\s+(?:a\s+)?new\s+tab|new\s+tab|reopen\s+(?:the\s+)?(?:last\s+|closed\s+)?tab|undo\s+close\s+tab)\b"#,
+            #"(?i)\b(?:open\s+(?:a\s+)?(?:new\s+)?(?:private|incognito)\s+(?:window|tab)|(?:new\s+)?(?:private|incognito)\s+(?:window|tab))\b"#,
+            #"(?i)\b(?:next|previous|prev|last)\s+tab\b"#,
             #"(?i)\b(?:close|switch|go\s+to|list|show)\s+(?:(?:the|my|this|current|active|all|open|to|first|second|third|fourth|fifth|one|two|three|four|five|\d+)\s+)*(?:browser\s+)?tabs?\b"#,
             #"(?i)\b(?:switch|go)\s+(?:to\s+)?tab\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|first|second|third)\b"#,
             #"(?i)\b(?:press|send|hit)\s+(?:command|cmd|control|ctrl|option|alt|shift|enter|return|escape|tab)\b"#,
-            #"(?i)\b(?:go\s+back|go\s+forward|reload|refresh)\s+(?:in\s+)?(?:chrome|safari|browser|this\s+page|the\s+page)\b"#,
+            #"(?i)\b(?:go\s+back|go\s+forward|reload|refresh)(?:\s+(?:the\s+|this\s+)?(?:page|tab|browser|window))?\b"#,
             #"(?i)\b(?:automate|use\s+agent|agent\s+mode|do\s+this\s+for\s+me)\b"#
         ]
         for pat in guiPatterns {

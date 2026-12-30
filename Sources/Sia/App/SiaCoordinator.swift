@@ -58,8 +58,8 @@ final class SiaCoordinator: ObservableObject {
         wireCallbacks()
     }
 
-    /// Continuously tracks the last active non-Sia app so Menu Bar / Dock summons still know
-    /// which browser/editor window you were reading for Screen Vision & Selected-Text!
+    /// Continuously tracks the last active non-Sia app AND the most recently used browser so Menu Bar / Dock /
+    /// voice summons always know which browser or editor window you're using!
     private func startTrackingExternalApps() {
         captureFrontmostExternalApp()
         appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -72,6 +72,7 @@ final class SiaCoordinator: ObservableObject {
             if app.processIdentifier != myPID {
                 Task { @MainActor in
                     self?.lastExternalApp = app
+                    NativeBrowserController.shared.recordActiveBrowserIfApplicable(app)
                 }
             }
         }
@@ -308,6 +309,7 @@ final class SiaCoordinator: ObservableObject {
     private func captureFrontmostExternalApp() {
         if let ext = SelectedTextService.shared.frontmostExternalApp() {
             lastExternalApp = ext
+            NativeBrowserController.shared.recordActiveBrowserIfApplicable(ext)
         }
     }
 

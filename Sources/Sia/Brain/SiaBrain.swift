@@ -1061,7 +1061,7 @@ final class SiaBrain: ObservableObject {
         )
         if explicitYouTubeIntent {
             let ytQuery = extractYouTubeQuery(from: stripped)
-            let targetBrowser = browser ?? "Google Chrome"
+            let targetBrowser = NativeBrowserController.shared.resolveTargetBrowser(explicitName: browser, targetApp: targetApp)
             if let ytQuery, !ytQuery.isEmpty {
                 onStatusUpdate("Playing on YouTube")
                 let res = await inspector.openInBrowser(
@@ -1100,7 +1100,7 @@ final class SiaBrain: ObservableObject {
         // 13. Open explicit URL or domain ("open github.com", "go to notion.so", "open https://...")
         if !isQuestion, let domainURL = extractExplicitURLOrDomain(from: stripped),
            (lower.hasPrefix("open ") || lower.hasPrefix("go to ") || lower.hasPrefix("visit ")) {
-            let targetBrowser = browser ?? "Google Chrome"
+            let targetBrowser = NativeBrowserController.shared.resolveTargetBrowser(explicitName: browser, targetApp: targetApp)
             onStatusUpdate("Opening \(domainURL)")
             let res = await inspector.openInBrowser(browserName: targetBrowser, url: domainURL)
             return BrainResponse(
@@ -1138,7 +1138,7 @@ final class SiaBrain: ObservableObject {
                     quickDismissDelay: res.hasPrefix("Opened ") ? 1.0 : nil
                 )
             }
-            let targetBrowser = browser ?? "Google Chrome"
+            let targetBrowser = NativeBrowserController.shared.resolveTargetBrowser(explicitName: browser, targetApp: targetApp)
             onStatusUpdate("Opening \(site)")
             let res = await inspector.openInBrowser(browserName: targetBrowser, url: site)
             return BrainResponse(
@@ -1171,9 +1171,16 @@ final class SiaBrain: ObservableObject {
         // Guarded so "show me the weather", "switch to tab 1 in Safari", or "start explaining AI" NEVER gets misrouted as a fake app!
         if !isQuestion, let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
             let isAmbiguousVerb = lower.hasPrefix("show ") || lower.hasPrefix("start ")
-            let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
+            let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+|a\s+)"#, with: "", options: .regularExpression)
             let cleanedLower = cleanedTarget.lowercased()
-            let isBrowserTabTarget = cleanedLower.hasPrefix("tab ") || cleanedLower == "tab" || cleanedLower.contains(" tabs") || cleanedLower.hasPrefix("tabs")
+            let isBrowserTabTarget = cleanedLower.hasPrefix("tab ")
+                || cleanedLower == "tab"
+                || cleanedLower.contains(" tabs")
+                || cleanedLower.hasPrefix("tabs")
+                || cleanedLower.contains("new tab")
+                || cleanedLower.contains("closed tab")
+                || cleanedLower.contains("private window")
+                || cleanedLower.contains("incognito")
             if !isBrowserTabTarget, let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
                 return BrainResponse(
                     reply: folderRes,

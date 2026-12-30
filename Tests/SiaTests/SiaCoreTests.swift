@@ -308,12 +308,20 @@ final class SiaCoreTests: XCTestCase {
     }
 
     func testRealWorldAgentVoiceAndFallbackParsers() {
-        // Real prompts observed in Sia history.json
+        // Real prompts observed in Sia history.json & natural browser commands
         XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Scroll down the page"))
         XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Scroll down pages"))
         XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Switch two tab to Google Chrome"))
         XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Type hello World in search box"))
         XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Press command Te"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Open a new tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("New tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Reopen closed tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Next tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Previous tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Refresh page"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Go back"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Open a private window"))
 
         XCTAssertEqual(NocaAgentHarness.extractSpokenTabIndex(from: "switch two tab to google chrome"), 2)
         XCTAssertEqual(NocaAgentHarness.extractSpokenTabIndex(from: "go to tab 3"), 3)

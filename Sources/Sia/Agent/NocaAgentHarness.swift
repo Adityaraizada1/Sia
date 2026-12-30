@@ -924,32 +924,94 @@ final class NocaAgentHarness {
             return RunResult(reply: res.ok ? "Scrolled \(dir)." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled \(dir.capitalized)"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
         }
 
-        // 2. Close active browser tab ("close tab", "close this tab", "close the current tab")
-        if !isChained && (lower == "close tab" || lower == "close this tab" || lower == "close the tab" || lower == "close the current tab" || lower == "close current tab") {
-            let bName = detectBrowserHint(in: lower, fallbackApp: targetApp)
-            let res = await browser.closeTab(index: nil, browserName: bName)
-            let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Closed active tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_1")
-            runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.ok ? "Closed tab." : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Closed Tab" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
+        // 2. Natural Browser Tab & Navigation Commands — auto-detects the currently active/open browser!
+        //    ("open a new tab", "new tab", "reopen closed tab", "next tab", "previous tab", "refresh page", "go back", "go forward", "open incognito/private window")
+        if !isChained {
+            let explicitBrowser = detectExplicitBrowserHint(in: lower)
+
+            if lower.contains("new tab") || lower == "open tab" || lower == "open a tab" {
+                let res = await browser.openNewTab(browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Opened new tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_tab_new")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.ok ? res.output : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["New Tab"], succeeded: res.ok, citedObservationIDs: ["direct_tab_new"], isCompactAction: res.ok)
+            }
+
+            if lower.contains("reopen") && lower.contains("tab") || lower.contains("undo close tab") {
+                let res = await browser.reopenClosedTab(browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Reopened closed tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_tab_reopen")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Reopened Tab"], succeeded: res.ok, citedObservationIDs: ["direct_tab_reopen"], isCompactAction: res.ok)
+            }
+
+            if lower.contains("next tab") {
+                let res = await browser.cycleTab(next: true, browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Next tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_tab_next")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Next Tab"], succeeded: res.ok, citedObservationIDs: ["direct_tab_next"], isCompactAction: res.ok)
+            }
+
+            if lower.contains("previous tab") || lower.contains("prev tab") || lower == "last tab" || lower == "go to last tab" {
+                let res = await browser.cycleTab(next: false, browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Previous tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_tab_prev")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Previous Tab"], succeeded: res.ok, citedObservationIDs: ["direct_tab_prev"], isCompactAction: res.ok)
+            }
+
+            if (lower.contains("incognito") || lower.contains("private window") || lower.contains("private tab")) && !lower.contains("what ") {
+                let res = await browser.openPrivateWindow(browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Private window", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_tab_priv")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Private Window"], succeeded: res.ok, citedObservationIDs: ["direct_tab_priv"], isCompactAction: res.ok)
+            }
+
+            if lower == "refresh" || lower == "reload" || lower.contains("refresh page") || lower.contains("refresh the page") || lower.contains("refresh this page") || lower.contains("reload page") || lower.contains("reload the page") || lower.contains("reload this page") || lower.contains("reload tab") {
+                let res = await browser.refreshPage(browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Refreshed page", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_refresh")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Refreshed"], succeeded: res.ok, citedObservationIDs: ["direct_refresh"], isCompactAction: res.ok)
+            }
+
+            if lower == "go back" || lower == "go back a page" || lower == "previous page" || lower.hasPrefix("go back in ") {
+                let res = await browser.navigateHistory(back: true, browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Went back", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_back")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Back"], succeeded: res.ok, citedObservationIDs: ["direct_back"], isCompactAction: res.ok)
+            }
+
+            if lower == "go forward" || lower == "go forward a page" || lower == "next page" || lower.hasPrefix("go forward in ") {
+                let res = await browser.navigateHistory(back: false, browserName: explicitBrowser, targetApp: targetApp)
+                let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Went forward", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_fwd")
+                runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+                return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Forward"], succeeded: res.ok, citedObservationIDs: ["direct_fwd"], isCompactAction: res.ok)
+            }
         }
 
-        // 3. List open browser tabs ("list my browser tabs", "show open tabs")
+        // 3. Close active browser tab ("close tab", "close this tab", "close the current tab")
+        if !isChained && (lower == "close tab" || lower == "close this tab" || lower == "close the tab" || lower == "close the current tab" || lower == "close current tab" || lower.hasPrefix("close tab in ") || lower.hasPrefix("close this tab in ")) {
+            let explicitBrowser = detectExplicitBrowserHint(in: lower)
+            let res = await browser.closeTab(index: nil, browserName: explicitBrowser, targetApp: targetApp)
+            let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Closed active tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_1")
+            runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
+            return RunResult(reply: res.ok ? res.output : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Closed Tab" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
+        }
+
+        // 4. List open browser tabs ("list my browser tabs", "show open tabs")
         if !isChained && (lower.contains("list") || lower.contains("show") || lower.contains("what")) && lower.contains("tabs") {
-            let bName = detectBrowserHint(in: lower, fallbackApp: targetApp)
-            let res = await browser.listTabs(browserName: bName)
+            let explicitBrowser = detectExplicitBrowserHint(in: lower)
+            let res = await browser.listTabs(browserName: explicitBrowser, targetApp: targetApp)
             let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Listed browser tabs", detail: String(res.output.prefix(120)), status: res.ok ? .succeeded : .failed, observationID: "direct_1")
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
             return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Browser Tabs" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: false)
         }
 
-        // 4. Switch browser tab ("switch to tab 2", "go to tab two in Chrome", "switch two tab to Google Chrome")
+        // 5. Switch browser tab ("switch to tab 2", "go to tab two in Chrome", "switch two tab to Google Chrome")
         if !isChained && (lower.contains("tab") && (lower.contains("switch") || lower.contains("go to"))),
            let tabIdx = Self.extractSpokenTabIndex(from: lower) {
-            let bName = detectBrowserHint(in: lower, fallbackApp: targetApp)
-            let res = await browser.switchTab(index: tabIdx, browserName: bName)
+            let explicitBrowser = detectExplicitBrowserHint(in: lower)
+            let res = await browser.switchTab(index: tabIdx, browserName: explicitBrowser, targetApp: targetApp)
             let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Switched to tab \(tabIdx)", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_1")
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.ok ? "Switched to tab \(tabIdx)." : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Tab \(tabIdx)" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
+            return RunResult(reply: res.ok ? res.output : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Tab \(tabIdx)" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
         }
 
         // 5. Direct keyboard shortcut ("press command t", "press command te", "press cmd shift t", "press enter")
@@ -1065,15 +1127,19 @@ final class NocaAgentHarness {
         return nil
     }
 
-    private func detectBrowserHint(in lower: String, fallbackApp: NSRunningApplication?) -> String? {
+    private func detectExplicitBrowserHint(in lower: String) -> String? {
         if lower.contains("safari") { return "Safari" }
         if lower.contains("chrome") { return "Google Chrome" }
         if lower.contains("arc") { return "Arc" }
         if lower.contains("brave") { return "Brave Browser" }
         if lower.contains("edge") { return "Microsoft Edge" }
-        if let name = fallbackApp?.localizedName, NativeBrowserController.isSupportedBrowser(appName: name) {
-            return name
-        }
+        if lower.contains("firefox") { return "Firefox" }
+        if lower.contains("opera") { return "Opera" }
+        if lower.contains("vivaldi") { return "Vivaldi" }
+        if lower.contains("orion") { return "Orion" }
+        if lower.contains("zen") { return "Zen" }
+        if lower.contains("dia") { return "Dia" }
+        if lower.contains("comet") { return "Comet" }
         return nil
     }
 

@@ -1149,12 +1149,12 @@ struct SettingsView: View {
 
     private var commandsSection: some View {
         VStack(spacing: 12) {
-            SettingsCard(title: "Browser & Page Control (Compact Pill)") {
-                commandRow("Scroll pages", "“Scroll down the page” · “Scroll up” · “Scroll to bottom”")
+            SettingsCard(title: "Browser & Page Control (Auto-Detects Active Browser)") {
+                commandRow("Open & manage tabs", "“Open a new tab” · “Close this tab” · “Reopen closed tab” · “Switch to tab 2” · “Next tab”")
                 cardDivider
-                commandRow("Switch & close tabs", "“Switch to tab 2” · “Close this tab” · “List my browser tabs”")
+                commandRow("Navigate & scroll", "“Scroll down the page” · “Scroll to bottom” · “Refresh page” · “Go back” · “Go forward”")
                 cardDivider
-                commandRow("Type & click", "“Type hello world in search box” · “Click Settings” · “Press Command T”")
+                commandRow("Type & click", "“Type hello world in search box” · “Click Settings” · “List my browser tabs”")
             }
 
             SettingsCard(title: "Files, Terminal & Multi-Step Agent") {

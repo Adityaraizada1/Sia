@@ -70,7 +70,9 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
 
-        if !settings.hasCompletedOnboarding || !permissions.allCorePermissionsGranted {
+        // Only show first-run onboarding if the user hasn't completed onboarding yet.
+        // Never nag with the "Welcome to Sia" permission sheet on subsequent launches once completed!
+        if !settings.hasCompletedOnboarding {
             openOnboardingWindow()
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
@@ -93,7 +95,7 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Clicking Sia in the Dock, Launchpad, or /Applications activates Sia immediately!
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard hasLaunchedOnce else { return true }
-        if !permissions.allCorePermissionsGranted {
+        if !settings.hasCompletedOnboarding {
             openOnboardingWindow()
         } else if coordinator.isHUDVisible {
             coordinator.dismissHUD()

@@ -509,8 +509,8 @@ final class NativeComputerController {
                 }
             }
 
-            guard postOK else {
-                return (false, false, "macOS is blocking Sia from sending keyboard input after the app update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
+            guard AXIsProcessTrusted() else {
+                return (false, false, "Enable Accessibility for Sia in System Settings so I can type into apps.")
             }
 
             let typed = postUnicodeString(text, targetPID: obs.appPID)
@@ -533,8 +533,8 @@ final class NativeComputerController {
             let axOK = AXIsProcessTrusted()
             let postOK = CGPreflightPostEventAccess()
             NSLog("[Sia Agent] press_hotkey axTrusted=%d postEvent=%d keys=%@", axOK ? 1 : 0, postOK ? 1 : 0, keys.joined(separator: "+"))
-            guard axOK && postOK else {
-                return (false, false, "macOS is blocking Sia from sending keyboard shortcuts after the update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
+            guard axOK || postOK else {
+                return (false, false, "Enable Accessibility for Sia in System Settings so I can send keyboard shortcuts.")
             }
             guard !keys.isEmpty else {
                 return (false, false, "No keys provided for hotkey.")
@@ -572,20 +572,11 @@ final class NativeComputerController {
             let dir = direction.lowercased()
             NSLog("[Sia Agent] scroll axTrusted=%d postEvent=%d app=%@ dir=%@", axOK ? 1 : 0, postOK ? 1 : 0, obs.appName, dir)
 
-            guard axOK else {
+            guard axOK || postOK else {
                 return (false, false, "Enable Accessibility for Sia in System Settings so I can scroll pages.")
             }
 
             await activateTargetApp(pid: obs.appPID)
-
-            // If macOS blocked CGEvent PostEvent (e.g. stale ad-hoc Accessibility grant), try pure AXScrollBar first;
-            // if that also can't scroll, tell the user truthfully instead of faking success!
-            if !postOK {
-                if scrollViaAccessibility(pid: obs.appPID, direction: dir, amount: amount) {
-                    return (true, false, "Scrolled \(dir) in \(obs.appName).")
-                }
-                return (false, false, "macOS is blocking Sia from posting scroll events after the app update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
-            }
 
             onToggleHUDClickThrough?(true)
             defer { onToggleHUDClickThrough?(false) }
@@ -719,7 +710,7 @@ final class NativeComputerController {
     }
 
     private func performMouseClick(at point: CGPoint, clicks: Int) async -> Bool {
-        guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { return false }
+        guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else { return false }
         onToggleHUDClickThrough?(true)
         defer { onToggleHUDClickThrough?(false) }
 
@@ -748,7 +739,7 @@ final class NativeComputerController {
     }
 
     private func postUnicodeString(_ text: String, targetPID: pid_t = 0) -> Bool {
-        guard AXIsProcessTrusted() && CGPreflightPostEventAccess(),
+        guard AXIsProcessTrusted() || CGPreflightPostEventAccess(),
               let source = CGEventSource(stateID: .combinedSessionState) else { return false }
         let utf16 = Array(text.utf16)
         // Post in small chunks so CGEvent keyboard buffers never drop characters
@@ -878,10 +869,14 @@ final class NativeComputerController {
     }
 }
 
-// MARK: - 2. Native Browser Controller (Mirrors NOCA `browser_controller :8001` for Chrome/Safari/Arc/Brave)
+// MARK: - 2. Native Browser Controller (Mirrors NOCA `browser_controller :8001` with Auto Active-Browser Detection)
 
 final class NativeBrowserController: @unchecked Sendable {
     static let shared = NativeBrowserController()
+
+    private let browserLock = NSLock()
+    private var lastActiveBrowserName: String?
+
     private init() {}
 
     struct ActiveTabInfo: Equatable {
@@ -890,31 +885,163 @@ final class NativeBrowserController: @unchecked Sendable {
         let url: String
     }
 
+    static let supportedBrowserNames: [String] = [
+        "Safari", "Google Chrome", "Arc", "Brave Browser", "Microsoft Edge",
+        "Firefox", "Opera", "Vivaldi", "Orion", "Zen", "Dia", "Comet", "Chromium"
+    ]
+
     static func isSupportedBrowser(appName: String) -> Bool {
         let l = appName.lowercased()
-        return l.contains("chrome") || l.contains("safari") || l.contains("brave") || l.contains("arc") || l.contains("edge")
+        let signals = ["safari", "chrome", "chromium", "arc", "brave", "edge", "firefox", "opera", "vivaldi", "orion", "zen", "dia", "comet"]
+        return signals.contains(where: { l.contains($0) })
     }
 
-    private func resolveRunningBrowser(preferred: String?) -> String {
-        if let preferred, !preferred.isEmpty {
-            let l = preferred.lowercased()
-            if l.contains("safari") { return "Safari" }
-            if l.contains("brave") { return "Brave Browser" }
-            if l.contains("arc") { return "Arc" }
-            if l.contains("edge") { return "Microsoft Edge" }
-            if l.contains("chrome") { return "Google Chrome" }
+    /// Continuously records whichever browser the user most recently used so Sia automatically targets it.
+    func recordActiveBrowserIfApplicable(_ app: NSRunningApplication) {
+        guard let name = app.localizedName, Self.isSupportedBrowser(appName: name) else { return }
+        browserLock.lock()
+        lastActiveBrowserName = name
+        browserLock.unlock()
+    }
+
+    private func normalizeExplicitBrowser(_ raw: String) -> String {
+        let l = raw.lowercased()
+        if l.contains("safari") { return "Safari" }
+        if l.contains("brave") { return "Brave Browser" }
+        if l.contains("arc") { return "Arc" }
+        if l.contains("edge") { return "Microsoft Edge" }
+        if l.contains("firefox") { return "Firefox" }
+        if l.contains("opera") { return "Opera" }
+        if l.contains("vivaldi") { return "Vivaldi" }
+        if l.contains("orion") { return "Orion" }
+        if l.contains("zen") { return "Zen" }
+        if l.contains("dia") { return "Dia" }
+        if l.contains("comet") { return "Comet" }
+        if l.contains("chrome") { return "Google Chrome" }
+        return raw
+    }
+
+    /// Automatically determines which browser the user is currently using:
+    /// 1. Explicit browser named in the command (e.g. "in Safari")
+    /// 2. Currently active external app (`targetApp`) if it's a browser
+    /// 3. Most recently activated running browser (`lastActiveBrowserName`)
+    /// 4. Any currently open, visible running browser
+    /// 5. macOS system default web browser
+    func resolveTargetBrowser(explicitName: String? = nil, targetApp: NSRunningApplication? = nil) -> String {
+        if let explicitName, !explicitName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return normalizeExplicitBrowser(explicitName)
         }
-        let running = NSWorkspace.shared.runningApplications.compactMap(\.localizedName)
-        for candidate in ["Google Chrome", "Safari", "Arc", "Brave Browser", "Microsoft Edge"] {
-            if running.contains(where: { $0.localizedCaseInsensitiveCompare(candidate) == .orderedSame }) {
-                return candidate
+
+        // 2. Frontmost / target app when Sia was summoned
+        if let targetApp, !targetApp.isTerminated,
+           let name = targetApp.localizedName,
+           Self.isSupportedBrowser(appName: name) {
+            return name
+        }
+
+        let runningApps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated
+        }
+
+        // 3. Most recently used browser that is still running
+        browserLock.lock()
+        let recent = lastActiveBrowserName
+        browserLock.unlock()
+        if let recent, runningApps.contains(where: { ($0.localizedName ?? "").localizedCaseInsensitiveCompare(recent) == .orderedSame }) {
+            return recent
+        }
+
+        // 4. Any visible running browser (prefer non-hidden apps)
+        let runningBrowsers = runningApps.filter { Self.isSupportedBrowser(appName: $0.localizedName ?? "") }
+        if let visible = runningBrowsers.first(where: { !$0.isHidden }), let name = visible.localizedName {
+            return name
+        }
+        if let anyRunning = runningBrowsers.first, let name = anyRunning.localizedName {
+            return name
+        }
+
+        // 5. macOS system default browser (never hardcode Chrome if user defaults to Safari/Arc/Brave!)
+        if let httpsURL = URL(string: "https://example.com"),
+           let appURL = NSWorkspace.shared.urlForApplication(toOpen: httpsURL) {
+            let defaultName = appURL.deletingPathExtension().lastPathComponent
+            if !defaultName.isEmpty {
+                return defaultName
             }
         }
-        return "Google Chrome"
+        return "Safari"
     }
 
-    func getActiveTabState(browserName: String? = nil) async -> ActiveTabInfo? {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    private func resolveRunningBrowserApp(named browser: String) async -> NSRunningApplication? {
+        if let existing = NSWorkspace.shared.runningApplications.first(where: {
+            !$0.isTerminated && ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+        }) {
+            return existing
+        }
+        _ = await MacSystemInspector.shared.openApplication(named: browser)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        return NSWorkspace.shared.runningApplications.first(where: {
+            !$0.isTerminated && ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+        })
+    }
+
+    private func dispatchBrowserShortcut(
+        keys: [String],
+        browserName: String? = nil,
+        targetApp: NSRunningApplication? = nil,
+        successMessage: (String) -> String
+    ) async -> (ok: Bool, output: String) {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
+        guard let app = await resolveRunningBrowserApp(named: browser) else {
+            return (false, "I couldn't open \(browser) right now.")
+        }
+        let computer = await MainActor.run { NativeComputerController.shared }
+        let snap = await computer.observe(targetApp: app, includeScreenshot: false)
+        let res = await computer.pressHotkey(stateID: snap.stateID, keys: keys)
+        return res.ok ? (true, successMessage(browser)) : (false, res.message)
+    }
+
+    func openNewTab(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        await dispatchBrowserShortcut(keys: ["cmd", "t"], browserName: browserName, targetApp: targetApp) { browser in
+            "Opened a new tab in \(browser)."
+        }
+    }
+
+    func reopenClosedTab(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        await dispatchBrowserShortcut(keys: ["cmd", "shift", "t"], browserName: browserName, targetApp: targetApp) { browser in
+            "Reopened closed tab in \(browser)."
+        }
+    }
+
+    func cycleTab(next: Bool, browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let keys = next ? ["ctrl", "tab"] : ["ctrl", "shift", "tab"]
+        return await dispatchBrowserShortcut(keys: keys, browserName: browserName, targetApp: targetApp) { browser in
+            next ? "Switched to next tab in \(browser)." : "Switched to previous tab in \(browser)."
+        }
+    }
+
+    func refreshPage(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        await dispatchBrowserShortcut(keys: ["cmd", "r"], browserName: browserName, targetApp: targetApp) { browser in
+            "Refreshed page in \(browser)."
+        }
+    }
+
+    func navigateHistory(back: Bool, browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let keys = back ? ["cmd", "["] : ["cmd", "]"]
+        return await dispatchBrowserShortcut(keys: keys, browserName: browserName, targetApp: targetApp) { browser in
+            back ? "Went back in \(browser)." : "Went forward in \(browser)."
+        }
+    }
+
+    func openPrivateWindow(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
+        let keys = browser.lowercased().contains("firefox") ? ["cmd", "shift", "p"] : ["cmd", "shift", "n"]
+        return await dispatchBrowserShortcut(keys: keys, browserName: browser, targetApp: targetApp) { b in
+            "Opened a private window in \(b)."
+        }
+    }
+
+    func getActiveTabState(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> ActiveTabInfo? {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
         let script: String
         if browser == "Safari" {
             script = """
@@ -945,8 +1072,8 @@ final class NativeBrowserController: @unchecked Sendable {
         )
     }
 
-    func listTabs(browserName: String? = nil) async -> (ok: Bool, output: String) {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    func listTabs(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
 
         // 1. Try pure Accessibility tab inspection FIRST (zero AppleScript Automation privacy popups!)
         let axTabs = await MainActor.run {
@@ -996,8 +1123,8 @@ final class NativeBrowserController: @unchecked Sendable {
         return (true, out.isEmpty ? "No open tabs in \(browser)." : "\(browser) tabs:\n\(out)")
     }
 
-    func switchTab(index: Int, browserName: String? = nil) async -> (ok: Bool, output: String) {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    func switchTab(index: Int, browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
         let safeIdx = max(1, index)
 
         // 1. Try pure Accessibility AXPress on the tab element FIRST (zero CGEvent, zero Automation popup!)
@@ -1008,10 +1135,8 @@ final class NativeBrowserController: @unchecked Sendable {
         }
 
         // 2. Fallback: Cmd+1..8 via cgSessionEventTap (works in Chrome, Safari, Arc, Brave, Edge!)
-        if safeIdx <= 8, AXIsProcessTrusted() && CGPreflightPostEventAccess(),
-           let app = NSWorkspace.shared.runningApplications.first(where: {
-               ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
-           }) {
+        if safeIdx <= 8, (AXIsProcessTrusted() || CGPreflightPostEventAccess()),
+           let app = await resolveRunningBrowserApp(named: browser) {
             let snap = await axSwitch.observe(targetApp: app, includeScreenshot: false)
             let keyRes = await axSwitch.pressHotkey(stateID: snap.stateID, keys: ["cmd", "\(safeIdx)"])
             if keyRes.ok {
@@ -1019,7 +1144,7 @@ final class NativeBrowserController: @unchecked Sendable {
             }
         }
 
-        // 2. Fallback to AppleScript (supports tab index > 8 when Automation is enabled)
+        // 3. Fallback to AppleScript (supports tab index > 8 when Automation is enabled)
         let script: String
         if browser == "Safari" {
             script = """
@@ -1050,14 +1175,12 @@ final class NativeBrowserController: @unchecked Sendable {
             : (false, "Couldn't switch to tab \(safeIdx) in \(browser).")
     }
 
-    func closeTab(index: Int?, browserName: String? = nil) async -> (ok: Bool, output: String) {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    func closeTab(index: Int?, browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> (ok: Bool, output: String) {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
 
         // 1. For closing the current tab (no specific index), Cmd+W via Accessibility needs ZERO Automation popups!
-        if index == nil, AXIsProcessTrusted(),
-           let app = NSWorkspace.shared.runningApplications.first(where: {
-               ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
-           }) {
+        if index == nil, (AXIsProcessTrusted() || CGPreflightPostEventAccess()),
+           let app = await resolveRunningBrowserApp(named: browser) {
             let computer = await MainActor.run { NativeComputerController.shared }
             let snap = await computer.observe(targetApp: app, includeScreenshot: false)
             let keyRes = await computer.pressHotkey(stateID: snap.stateID, keys: ["cmd", "w"])
@@ -1087,13 +1210,13 @@ final class NativeBrowserController: @unchecked Sendable {
             : (false, "Couldn't close tab in \(browser).")
     }
 
-    func navigate(url rawURL: String, browserName: String? = nil) async -> String {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    func navigate(url rawURL: String, browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> String {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
         return await MacSystemInspector.shared.openInBrowser(browserName: browser, url: rawURL)
     }
 
-    func readActivePageText(browserName: String? = nil) async -> String {
-        let browser = resolveRunningBrowser(preferred: browserName)
+    func readActivePageText(browserName: String? = nil, targetApp: NSRunningApplication? = nil) async -> String {
+        let browser = resolveTargetBrowser(explicitName: browserName, targetApp: targetApp)
         let js = "document.body ? document.body.innerText.slice(0, 3500) : ''"
         let script: String
         if browser == "Safari" {

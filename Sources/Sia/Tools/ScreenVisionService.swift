@@ -94,6 +94,10 @@ final class ScreenVisionService: @unchecked Sendable {
             self.encodeDownscaledJPEG(cgImage: imageToEncode, maxDimension: 1280, quality: 0.72)
         }.value
 
+        await MainActor.run {
+            PermissionsManager.shared.markScreenRecordingVerifiedLive()
+        }
+
         return ScreenVisionContext(
             appName: appName,
             windowTitle: windowTitle,

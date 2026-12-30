@@ -31,14 +31,26 @@ final class PermissionsManager: ObservableObject {
     func refresh() {
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechRecognitionGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
-        accessibilityGranted = AXIsProcessTrusted() && CGPreflightPostEventAccess()
-        screenRecordingGranted = CGPreflightScreenCaptureAccess()
+        // On macOS 15–27, CGPreflightPostEventAccess() can stay cached as false for the process lifetime
+        // even after permission is granted in System Settings. AXIsProcessTrusted() reflects live trust,
+        // and we also treat either AX trust or PostEvent preflight as granted so Sia never nags falsely.
+        accessibilityGranted = AXIsProcessTrusted() || CGPreflightPostEventAccess()
+        if CGPreflightScreenCaptureAccess() {
+            screenRecordingGranted = true
+        }
 
         let calStatus = EKEventStore.authorizationStatus(for: .event)
         calendarGranted = (calStatus == .fullAccess)
 
         let remStatus = EKEventStore.authorizationStatus(for: .reminder)
         remindersGranted = (remStatus == .fullAccess)
+    }
+
+    /// Marks Screen Recording granted when ScreenCaptureKit succeeds live (macOS caches CGPreflight as false until relaunch).
+    func markScreenRecordingVerifiedLive() {
+        if !screenRecordingGranted {
+            screenRecordingGranted = true
+        }
     }
 
     func startPolling() {
@@ -74,6 +86,11 @@ final class PermissionsManager: ObservableObject {
     }
 
     func requestAccessibilityPrompt() {
+        // Never prompt again if already trusted in System Settings!
+        if AXIsProcessTrusted() {
+            accessibilityGranted = true
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
