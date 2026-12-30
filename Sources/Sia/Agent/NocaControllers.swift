@@ -268,9 +268,9 @@ final class NativeComputerController {
         return best?.el
     }
 
-    /// Reads open tab titles of Chrome/Safari/Arc/Brave purely via macOS Accessibility (`AXUIElement`) —
+    /// Reads open tab elements of Chrome/Safari/Arc/Brave purely via macOS Accessibility (`AXUIElement`) —
     /// works with ZERO AppleScript Automation privacy popups!
-    func listBrowserTabsViaAccessibility(browserName: String) -> [String] {
+    private func findBrowserTabElements(browserName: String) -> [(title: String, element: AXUIElement)] {
         guard AXIsProcessTrusted() else { return [] }
         guard let app = NSWorkspace.shared.runningApplications.first(where: {
             ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browserName) == .orderedSame
@@ -283,13 +283,13 @@ final class NativeComputerController {
             return []
         }
 
-        // BFS to locate AXTabGroup and read its AXRadioButton / AXTab children
+        // BFS to locate AXTabGroup and collect its AXRadioButton / AXTab children
         var queue: [(AXUIElement, Int)] = [(win, 0)]
         var idx = 0
         var visited = 0
-        var tabs: [String] = []
+        var tabs: [(String, AXUIElement)] = []
 
-        while idx < queue.count && visited < 260 {
+        while idx < queue.count && visited < 280 {
             let (node, depth) = queue[idx]
             idx += 1
             visited += 1
@@ -305,7 +305,7 @@ final class NativeComputerController {
                             copyAXString(child, attribute: kAXDescriptionAttribute as CFString)
                         )
                         if !t.isEmpty && !t.lowercased().contains("new tab") {
-                            tabs.append(t)
+                            tabs.append((t, child))
                         }
                     }
                 }
@@ -319,6 +319,79 @@ final class NativeComputerController {
             }
         }
         return tabs
+    }
+
+    func listBrowserTabsViaAccessibility(browserName: String) -> [String] {
+        findBrowserTabElements(browserName: browserName).map(\.title)
+    }
+
+    /// Switches directly to the 1-based tab index via pure `AXPress` (ZERO CGEvent, ZERO Automation popup!).
+    func switchBrowserTabViaAccessibility(browserName: String, index: Int) async -> (ok: Bool, message: String) {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browserName) == .orderedSame
+        }) else {
+            return (false, "\(browserName) isn't open right now.")
+        }
+        await activateTargetApp(pid: app.processIdentifier)
+        let tabs = findBrowserTabElements(browserName: browserName)
+        let zeroIdx = index - 1
+        guard zeroIdx >= 0 && zeroIdx < tabs.count else {
+            return (false, "")
+        }
+        let target = tabs[zeroIdx]
+        let err = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+        if err == .success {
+            return (true, "Switched to tab \(index): \(target.title).")
+        }
+        return (false, "")
+    }
+
+    /// Attempts native AXScrollBar value scroll as a fallback when CGEvent PostEvent is restricted.
+    private func scrollViaAccessibility(pid: pid_t, direction: String, amount: Int) -> Bool {
+        guard AXIsProcessTrusted(), pid != 0 else { return false }
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let win = copyAXElement(axApp, attribute: kAXFocusedWindowAttribute as CFString)
+            ?? copyAXElement(axApp, attribute: kAXMainWindowAttribute as CFString)
+            ?? copyAXElementArray(axApp, attribute: kAXWindowsAttribute as CFString).first else {
+            return false
+        }
+
+        // BFS to find vertical AXScrollBar inside the window
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var idx = 0
+        var visited = 0
+        let wantHorizontal = (direction == "left" || direction == "right")
+
+        while idx < queue.count && visited < 320 {
+            let (node, depth) = queue[idx]
+            idx += 1
+            visited += 1
+            let role = copyAXString(node, attribute: kAXRoleAttribute as CFString) ?? ""
+
+            if role == "AXScrollBar" {
+                let orient = copyAXString(node, attribute: kAXOrientationAttribute as CFString) ?? ""
+                let isHoriz = orient.lowercased().contains("horizontal")
+                if isHoriz == wantHorizontal {
+                    var valRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(node, kAXValueAttribute as CFString, &valRef) == .success,
+                       let cur = valRef as? Double {
+                        let step = min(0.35, max(0.08, Double(amount) * 0.02))
+                        let delta = (direction == "up" || direction == "left") ? -step : step
+                        let next = max(0.0, min(1.0, cur + delta))
+                        if AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, next as CFNumber) == .success {
+                            return true
+                        }
+                    }
+                }
+            }
+
+            if depth < 8 {
+                for child in copyAXElementArray(node, attribute: kAXChildrenAttribute as CFString).prefix(30) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return false
     }
 
     // MARK: - Window Discovery (`/accessibility/windows`)
@@ -408,44 +481,42 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            guard AXIsProcessTrusted() else {
+            let axOK = AXIsProcessTrusted()
+            let postOK = CGPreflightPostEventAccess()
+            NSLog("[Sia Agent] type_text axTrusted=%d postEvent=%d app=%@", axOK ? 1 : 0, postOK ? 1 : 0, obs.appName)
+            guard axOK else {
                 return (false, false, "Enable Accessibility for Sia in System Settings so I can type into apps.")
             }
             await activateTargetApp(pid: obs.appPID)
 
-            if let elementID, let snap = obs.elements.first(where: { $0.id == elementID }) {
-                // Click element center to reliably focus Chrome/Electron/native input boxes
-                _ = await performMouseClick(at: snap.frame.centerPoint, clicks: 1)
-                try? await Task.sleep(nanoseconds: 80_000_000)
-
-                // Try native AXValue only if keyboard typing isn't preferred; actually unicode CGEvent works
-                // reliably in Chrome/Safari/Slack/VS Code AND native inputs!
-                let typed = postUnicodeString(text)
-                if typed {
-                    if pressEnter {
+            // 1. Prefer pure AXUIElement focus + AXValue when targeting a semantic text/search field
+            //    (works cleanly even if macOS restricts synthetic mouse clicks!).
+            if let elementID, let snap = obs.elements.first(where: { $0.id == elementID }),
+               let axElement = retainedElements[stateID]?[elementID] {
+                _ = AXUIElementSetAttributeValue(axElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if AXUIElementSetAttributeValue(axElement, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                    if pressEnter && postOK {
                         try? await Task.sleep(nanoseconds: 70_000_000)
-                        postKeyCombo(keyCode: 36, flags: [])
+                        postKeyCombo(keyCode: 36, flags: [], targetPID: obs.appPID)
                     }
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    return (true, false, "Typed \"\(String(text.prefix(60)))\" into [\(elementID)] \"\(snap.title)\"\(pressEnter ? " and pressed Enter" : "").")
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    return (true, false, "Typed \"\(String(text.prefix(60)))\" into \(snap.title.isEmpty ? obs.appName : snap.title)\(pressEnter && postOK ? " and pressed Enter" : "").")
                 }
-                // Secondary fallback: AXValue direct assignment
-                if let axElement = retainedElements[stateID]?[elementID] {
-                    _ = AXUIElementSetAttributeValue(axElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    if AXUIElementSetAttributeValue(axElement, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
-                        if pressEnter {
-                            try? await Task.sleep(nanoseconds: 70_000_000)
-                            postKeyCombo(keyCode: 36, flags: [])
-                        }
-                        return (true, false, "Entered text into [\(elementID)] \"\(snap.title)\".")
-                    }
+                if postOK {
+                    _ = await performMouseClick(at: snap.frame.centerPoint, clicks: 1)
+                    try? await Task.sleep(nanoseconds: 80_000_000)
                 }
             }
 
-            let typed = postUnicodeString(text)
+            guard postOK else {
+                return (false, false, "macOS is blocking Sia from sending keyboard input after the app update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
+            }
+
+            let typed = postUnicodeString(text, targetPID: obs.appPID)
             if pressEnter {
                 try? await Task.sleep(nanoseconds: 70_000_000)
-                postKeyCombo(keyCode: 36, flags: [])
+                postKeyCombo(keyCode: 36, flags: [], targetPID: obs.appPID)
             }
             try? await Task.sleep(nanoseconds: 120_000_000)
             return typed
@@ -459,8 +530,11 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            guard AXIsProcessTrusted() else {
-                return (false, false, "Enable Accessibility for Sia in System Settings so I can send keyboard shortcuts.")
+            let axOK = AXIsProcessTrusted()
+            let postOK = CGPreflightPostEventAccess()
+            NSLog("[Sia Agent] press_hotkey axTrusted=%d postEvent=%d keys=%@", axOK ? 1 : 0, postOK ? 1 : 0, keys.joined(separator: "+"))
+            guard axOK && postOK else {
+                return (false, false, "macOS is blocking Sia from sending keyboard shortcuts after the update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
             }
             guard !keys.isEmpty else {
                 return (false, false, "No keys provided for hotkey.")
@@ -482,7 +556,7 @@ final class NativeComputerController {
             guard let code = primaryKeyCode else {
                 return (false, false, "Unsupported key in hotkey: \(keys.joined(separator: "+"))")
             }
-            postKeyCombo(keyCode: code, flags: flags)
+            postKeyCombo(keyCode: code, flags: flags, targetPID: obs.appPID)
             try? await Task.sleep(nanoseconds: 160_000_000)
             return (true, false, "Pressed \(keys.joined(separator: "+")) in \(obs.appName).")
         }
@@ -493,13 +567,28 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            guard AXIsProcessTrusted() else {
+            let axOK = AXIsProcessTrusted()
+            let postOK = CGPreflightPostEventAccess()
+            let dir = direction.lowercased()
+            NSLog("[Sia Agent] scroll axTrusted=%d postEvent=%d app=%@ dir=%@", axOK ? 1 : 0, postOK ? 1 : 0, obs.appName, dir)
+
+            guard axOK else {
                 return (false, false, "Enable Accessibility for Sia in System Settings so I can scroll pages.")
             }
-            onToggleHUDClickThrough?(true)
-            defer { onToggleHUDClickThrough?(false) }
 
             await activateTargetApp(pid: obs.appPID)
+
+            // If macOS blocked CGEvent PostEvent (e.g. stale ad-hoc Accessibility grant), try pure AXScrollBar first;
+            // if that also can't scroll, tell the user truthfully instead of faking success!
+            if !postOK {
+                if scrollViaAccessibility(pid: obs.appPID, direction: dir, amount: amount) {
+                    return (true, false, "Scrolled \(dir) in \(obs.appName).")
+                }
+                return (false, false, "macOS is blocking Sia from posting scroll events after the app update. Toggle Sia off and back on in System Settings → Privacy & Security → Accessibility, then relaunch Sia.")
+            }
+
+            onToggleHUDClickThrough?(true)
+            defer { onToggleHUDClickThrough?(false) }
 
             // Pick a safe scroll point in the middle-lower body of the active window (well below Sia's top-center HUD!)
             let scrollPoint: CGPoint
@@ -514,17 +603,17 @@ final class NativeComputerController {
                 scrollPoint = CGPoint(x: 700, y: 500)
             }
 
-            guard let source = CGEventSource(stateID: .hidSystemState) else {
-                return (false, false, "Failed to initialize HID event source for scrolling.")
+            guard let source = CGEventSource(stateID: .combinedSessionState) else {
+                return (false, false, "Failed to initialize session event source for scrolling.")
             }
 
+            // IMPORTANT: Post at `.cgSessionEventTap` (NOT `.cghidEventTap`, which macOS 26 SkyLight EventQuarantine rejects!)
             if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: scrollPoint, mouseButton: .left) {
-                move.post(tap: .cghidEventTap)
+                move.post(tap: .cgSessionEventTap)
             }
             try? await Task.sleep(nanoseconds: 55_000_000)
 
-            let dir = direction.lowercased()
-            let ticks = max(4, min(28, amount + 4))
+            let ticks = max(5, min(28, amount + 4))
             let pxPerTick: Int32 = 58
             let dy: Int32
             let dx: Int32
@@ -536,7 +625,6 @@ final class NativeComputerController {
             default: (dx, dy) = (0, -pxPerTick)
             }
 
-            // Smooth trackpad-like multi-tick pixel scroll burst (works reliably in Chrome, Safari, Arc, VS Code, PDF, Finder!)
             for _ in 0..<ticks {
                 if let ev = CGEvent(
                     scrollWheelEvent2Source: source,
@@ -547,7 +635,7 @@ final class NativeComputerController {
                     wheel3: 0
                 ) {
                     ev.location = scrollPoint
-                    ev.post(tap: .cghidEventTap)
+                    ev.post(tap: .cgSessionEventTap)
                 }
                 try? await Task.sleep(nanoseconds: 12_000_000)
             }
@@ -631,13 +719,13 @@ final class NativeComputerController {
     }
 
     private func performMouseClick(at point: CGPoint, clicks: Int) async -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { return false }
         onToggleHUDClickThrough?(true)
         defer { onToggleHUDClickThrough?(false) }
 
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        guard let source = CGEventSource(stateID: .combinedSessionState) else { return false }
         if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
-            move.post(tap: .cghidEventTap)
+            move.post(tap: .cgSessionEventTap)
         }
         try? await Task.sleep(nanoseconds: 30_000_000)
 
@@ -648,9 +736,9 @@ final class NativeComputerController {
             }
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickNum))
-            down.post(tap: .cghidEventTap)
+            down.post(tap: .cgSessionEventTap)
             try? await Task.sleep(nanoseconds: 25_000_000)
-            up.post(tap: .cghidEventTap)
+            up.post(tap: .cgSessionEventTap)
             if clickNum < clicks {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
@@ -659,8 +747,9 @@ final class NativeComputerController {
         return true
     }
 
-    private func postUnicodeString(_ text: String) -> Bool {
-        guard AXIsProcessTrusted(), let source = CGEventSource(stateID: .hidSystemState) else { return false }
+    private func postUnicodeString(_ text: String, targetPID: pid_t = 0) -> Bool {
+        guard AXIsProcessTrusted() && CGPreflightPostEventAccess(),
+              let source = CGEventSource(stateID: .combinedSessionState) else { return false }
         let utf16 = Array(text.utf16)
         // Post in small chunks so CGEvent keyboard buffers never drop characters
         let chunkSize = 16
@@ -672,24 +761,34 @@ final class NativeComputerController {
                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                if targetPID != 0 {
+                    down.postToPid(targetPID)
+                    up.postToPid(targetPID)
+                } else {
+                    down.post(tap: .cgSessionEventTap)
+                    up.post(tap: .cgSessionEventTap)
+                }
             }
             idx = end
         }
         return true
     }
 
-    private func postKeyCombo(keyCode: CGKeyCode, flags: CGEventFlags) {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+    private func postKeyCombo(keyCode: CGKeyCode, flags: CGEventFlags, targetPID: pid_t = 0) {
+        guard let source = CGEventSource(stateID: .combinedSessionState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return
         }
         down.flags = flags
         up.flags = flags
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        if targetPID != 0 && flags.isEmpty {
+            down.postToPid(targetPID)
+            up.postToPid(targetPID)
+        } else {
+            down.post(tap: .cgSessionEventTap)
+            up.post(tap: .cgSessionEventTap)
+        }
     }
 
     private func keyCodeForName(_ key: String) -> CGKeyCode? {
@@ -901,28 +1000,22 @@ final class NativeBrowserController: @unchecked Sendable {
         let browser = resolveRunningBrowser(preferred: browserName)
         let safeIdx = max(1, index)
 
-        // 1. Fast, zero-Automation-popup shortcut for tabs 1..8 (works in Chrome, Safari, Arc, Brave, Edge!)
-        if safeIdx <= 8, AXIsProcessTrusted() {
-            let switchedViaShortcut: (Bool, String) = await MainActor.run {
-                guard let app = NSWorkspace.shared.runningApplications.first(where: {
-                    ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
-                }) else {
-                    return (false, "")
-                }
-                return (true, app.localizedName ?? browser)
-            }
-            if switchedViaShortcut.0 {
-                let obs = await MainActor.run { NativeComputerController.shared }
-                let snap = await obs.observe(
-                    targetApp: NSWorkspace.shared.runningApplications.first(where: {
-                        ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
-                    }),
-                    includeScreenshot: false
-                )
-                let keyRes = await obs.pressHotkey(stateID: snap.stateID, keys: ["cmd", "\(safeIdx)"])
-                if keyRes.ok {
-                    return (true, "Switched to tab \(safeIdx) in \(browser).")
-                }
+        // 1. Try pure Accessibility AXPress on the tab element FIRST (zero CGEvent, zero Automation popup!)
+        let axSwitch = await MainActor.run { NativeComputerController.shared }
+        let axRes = await axSwitch.switchBrowserTabViaAccessibility(browserName: browser, index: safeIdx)
+        if axRes.ok {
+            return (true, axRes.message)
+        }
+
+        // 2. Fallback: Cmd+1..8 via cgSessionEventTap (works in Chrome, Safari, Arc, Brave, Edge!)
+        if safeIdx <= 8, AXIsProcessTrusted() && CGPreflightPostEventAccess(),
+           let app = NSWorkspace.shared.runningApplications.first(where: {
+               ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+           }) {
+            let snap = await axSwitch.observe(targetApp: app, includeScreenshot: false)
+            let keyRes = await axSwitch.pressHotkey(stateID: snap.stateID, keys: ["cmd", "\(safeIdx)"])
+            if keyRes.ok {
+                return (true, "Switched to tab \(safeIdx) in \(browser).")
             }
         }
 

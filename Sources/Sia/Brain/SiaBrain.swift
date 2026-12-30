@@ -1162,11 +1162,13 @@ final class SiaBrain: ObservableObject {
         }
 
         // 16. Open standard Finder folder OR launch/focus ANY installed app — crisp caption + 1-second auto-dismiss!
-        // Guarded so "show me the weather" or "start explaining AI" NEVER gets misrouted as a fake app!
+        // Guarded so "show me the weather", "switch to tab 1 in Safari", or "start explaining AI" NEVER gets misrouted as a fake app!
         if !isQuestion, let target = extractAppTarget(from: stripped, verbs: ["open", "launch", "start", "switch to", "show"]) {
             let isAmbiguousVerb = lower.hasPrefix("show ") || lower.hasPrefix("start ")
             let cleanedTarget = target.replacingOccurrences(of: #"(?i)^(my\s+|the\s+)"#, with: "", options: .regularExpression)
-            if let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
+            let cleanedLower = cleanedTarget.lowercased()
+            let isBrowserTabTarget = cleanedLower.hasPrefix("tab ") || cleanedLower == "tab" || cleanedLower.contains(" tabs") || cleanedLower.hasPrefix("tabs")
+            if !isBrowserTabTarget, let folderRes = inspector.openStandardFolder(named: cleanedTarget) {
                 return BrainResponse(
                     reply: folderRes,
                     toolsUsed: ["open_folder"],
@@ -1176,8 +1178,8 @@ final class SiaBrain: ObservableObject {
                 )
             }
             let targetWords = cleanedTarget.split(separator: " ").count
-            let isValidApp = inspector.canResolveAsAppOrFolder(named: cleanedTarget)
-            if !target.lowercased().hasPrefix("the file") && targetWords <= 4 && (!isAmbiguousVerb || isValidApp) {
+            let isValidApp = !isBrowserTabTarget && inspector.canResolveAsAppOrFolder(named: cleanedTarget)
+            if !isBrowserTabTarget && !target.lowercased().hasPrefix("the file") && targetWords <= 4 && (!isAmbiguousVerb || isValidApp) {
                 // For `open <X>` where X is unknown and looks like a phrase, only report missing app if clearly an app launch
                 if isValidApp || lower.hasPrefix("launch ") || lower.hasPrefix("switch to ") || (lower.hasPrefix("open ") && targetWords <= 2) {
                     onStatusUpdate("Opening \(target)")

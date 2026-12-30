@@ -127,6 +127,11 @@ final class OptionKeyMonitor {
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
+        // Never intercept Sia's own synthetic keyboard events posted by the Computer-Use Agent
+        if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier) {
+            return Unmanaged.passUnretained(event)
+        }
+
         if type == .keyDown {
             if keyCode == escapeKeyCode && isHUDVisibleProvider() {
                 DispatchQueue.main.async { [weak self] in

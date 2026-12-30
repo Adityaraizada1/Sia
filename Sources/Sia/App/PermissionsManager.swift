@@ -31,7 +31,7 @@ final class PermissionsManager: ObservableObject {
     func refresh() {
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechRecognitionGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
-        accessibilityGranted = AXIsProcessTrusted()
+        accessibilityGranted = AXIsProcessTrusted() && CGPreflightPostEventAccess()
         screenRecordingGranted = CGPreflightScreenCaptureAccess()
 
         let calStatus = EKEventStore.authorizationStatus(for: .event)
@@ -78,6 +78,7 @@ final class PermissionsManager: ObservableObject {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+        _ = CGRequestPostEventAccess()
         refresh()
     }
 
