@@ -364,7 +364,10 @@ final class SiaBrain: ObservableObject {
                     reply: agentResult.reply,
                     toolsUsed: agentResult.toolsUsed,
                     actionBadges: agentResult.actionBadges,
-                    agentSteps: agentResult.steps
+                    agentSteps: agentResult.steps,
+                    isCompactConfirmation: agentResult.isCompactAction,
+                    quickDismissDelay: agentResult.isCompactAction ? 1.35 : nil,
+                    suppressFollowUp: agentResult.isCompactAction
                 )
             } else {
                 // Even if Ollama is offline, still allow NOCA's zero-LLM direct controller fast paths (close tab, list tabs, scroll)
@@ -382,7 +385,10 @@ final class SiaBrain: ObservableObject {
                         toolsUsed: agentResult.toolsUsed,
                         actionBadges: agentResult.actionBadges,
                         agentSteps: agentResult.steps,
-                        usedOfflineFallback: true
+                        usedOfflineFallback: true,
+                        isCompactConfirmation: agentResult.isCompactAction,
+                        quickDismissDelay: agentResult.isCompactAction ? 1.35 : nil,
+                        suppressFollowUp: agentResult.isCompactAction
                     )
                 }
                 return BrainResponse(
@@ -938,35 +944,35 @@ final class SiaBrain: ObservableObject {
         if !isQuestion && (lower.contains("screenshot") || lower.contains("screen shot") || lower.contains("capture screen") || lower.contains("capture my screen")) {
             onStatusUpdate("Capturing screen")
             let res = inspector.takeScreenshot()
-            return BrainResponse(reply: res, toolsUsed: ["screenshot"], actionBadges: ["Screenshot Saved"])
+            return BrainResponse(reply: res, toolsUsed: ["screenshot"], actionBadges: ["Screenshot Saved"], isCompactConfirmation: true, quickDismissDelay: 1.6, suppressFollowUp: true)
         }
 
         // 5. Media Controls (Spotify / Apple Music / Chrome video)
         if lower == "pause" || lower == "pause music" || lower == "pause song" || lower == "pause playback" || lower == "pause video" || lower == "pause the video" || lower == "stop music" {
             let res = inspector.controlMedia(action: "pause")
-            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Paused"])
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Paused"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
         }
         if lower == "play music" || lower == "resume music" || lower == "resume playback" || lower == "resume song" || lower == "resume video" || lower == "resume the video" || lower == "unpause" {
             let res = inspector.controlMedia(action: "play")
-            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Playing"])
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Playing"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
         }
         if !isQuestion && (lower.contains("next track") || lower.contains("next song") || lower.contains("skip song") || lower.contains("skip track")) {
             let res = inspector.controlMedia(action: "next")
-            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Next Track"])
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Next Track"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
         }
         if !isQuestion && (lower.contains("previous track") || lower.contains("previous song") || lower.contains("last song")) {
             let res = inspector.controlMedia(action: "previous")
-            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Previous Track"])
+            return BrainResponse(reply: res, toolsUsed: ["media_control"], actionBadges: ["Previous Track"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
         }
 
         // 6. Brightness Controls — guarded against "what is the brightness of the sun?"
         if !isQuestion && (lower.contains("brightness") || lower.contains("brighter") || lower.contains("dim screen") || lower.contains("dim the screen") || lower.contains("dim display")) {
             if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("dim") {
                 let res = inspector.controlBrightness(direction: "down")
-                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Down"])
+                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Down"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             } else {
                 let res = inspector.controlBrightness(direction: "up")
-                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Up"])
+                return BrainResponse(reply: res, toolsUsed: ["brightness"], actionBadges: ["Brightness Up"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
         }
 
@@ -974,11 +980,11 @@ final class SiaBrain: ObservableObject {
         if !isQuestion {
             if lower.contains("minimize window") || lower == "minimize" || lower.contains("minimize this") {
                 let res = inspector.controlWindowOrSystem(action: "minimize_window", targetApp: targetApp)
-                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"])
+                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
             if lower.contains("show desktop") || lower.contains("hide all windows") || lower.contains("clear my screen") {
                 let res = inspector.controlWindowOrSystem(action: "show_desktop")
-                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Desktop"])
+                return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Desktop"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
             if lower.contains("lock screen") || lower.contains("lock my mac") || lower.contains("lock my laptop") {
                 let res = inspector.controlWindowOrSystem(action: "lock_screen")
@@ -1212,15 +1218,15 @@ final class SiaBrain: ObservableObject {
                     badge = "Dark Mode"
                 }
                 let res = inspector.controlSetting(action: action, value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [badge])
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [badge], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
             if (lower == "mute" || lower.hasPrefix("mute ") || lower.contains("mute audio") || lower.contains("mute sound") || lower.contains("mute volume") || lower.contains("mute my mac")) && !lower.contains("unmute") {
                 let res = inspector.controlSetting(action: "mute", value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Muted"])
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Muted"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
             if lower == "unmute" || lower.hasPrefix("unmute ") || lower.contains("unmute audio") || lower.contains("unmute sound") || lower.contains("unmute my mac") {
                 let res = inspector.controlSetting(action: "unmute", value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"])
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
             }
             if lower.contains("volume") && !lower.contains("volume of ") {
                 let isRelativeUp = lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") || lower.contains("raise")
@@ -1229,14 +1235,14 @@ final class SiaBrain: ObservableObject {
                 if isRelativeDown {
                     let delta = lower.contains("by ") ? num : nil
                     let res = inspector.controlSetting(action: "volume_down", value: delta.map { "\($0)" })
-                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume -\(delta!)%" : "Volume Down"])
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume -\(delta!)%" : "Volume Down"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
                 } else if isRelativeUp {
                     let delta = lower.contains("by ") ? num : nil
                     let res = inspector.controlSetting(action: "volume_up", value: delta.map { "\($0)" })
-                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume +\(delta!)%" : "Volume Up"])
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume +\(delta!)%" : "Volume Up"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
                 } else if let pct = num {
                     let res = inspector.controlSetting(action: "set_volume", value: "\(pct)")
-                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"])
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"], isCompactConfirmation: true, quickDismissDelay: 1.3, suppressFollowUp: true)
                 }
             }
         }

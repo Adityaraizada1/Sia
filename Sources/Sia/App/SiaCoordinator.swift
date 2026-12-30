@@ -843,7 +843,13 @@ final class SiaCoordinator: ObservableObject {
         }
         self.saveHistory()
 
-        let hasRich = result.snapshot != nil || !result.webResults.isEmpty || !result.agentSteps.isEmpty || result.pendingConfirmation != nil
+        // Only expand the card below when there is genuinely rich content to read;
+        // quick single-step actions (scroll, switch tab, close tab, hotkey, type, click, volume, etc.)
+        // stay right inside the sleek compact Sia pill!
+        let hasRich = result.snapshot != nil
+            || !result.webResults.isEmpty
+            || result.pendingConfirmation != nil
+            || (!result.agentSteps.isEmpty && !result.isCompactConfirmation)
         let useCompactCaption = result.isCompactConfirmation && !hasRich
         self.pendingQuickDismissDelay = result.quickDismissDelay
         self.showingCompactOnly = useCompactCaption

@@ -26,6 +26,25 @@ final class NocaAgentHarness {
         let actionBadges: [String]
         let succeeded: Bool
         let citedObservationIDs: [String]
+        let isCompactAction: Bool
+
+        init(
+            reply: String,
+            steps: [AgentStepRecord],
+            toolsUsed: [String],
+            actionBadges: [String],
+            succeeded: Bool,
+            citedObservationIDs: [String],
+            isCompactAction: Bool = false
+        ) {
+            self.reply = reply
+            self.steps = steps
+            self.toolsUsed = toolsUsed
+            self.actionBadges = actionBadges
+            self.succeeded = succeeded
+            self.citedObservationIDs = citedObservationIDs
+            self.isCompactAction = isCompactAction
+        }
     }
 
     // MARK: - Tool Schema Definitions (Computer, Browser, Terminal, Web, Finish)
@@ -568,13 +587,18 @@ final class NocaAgentHarness {
         }
         onAgentUpdate?(runState)
 
+        let compactTools: Set<String> = ["scroll_view", "press_hotkey", "click_element", "type_text", "focus_app"]
+        let allCompactTools = !toolsUsed.isEmpty && toolsUsed.allSatisfy { compactTools.contains($0) }
+        let shouldBeCompact = succeeded && allCompactTools && resolvedReply.count <= 110 && !resolvedReply.contains("\n")
+
         return RunResult(
             reply: resolvedReply,
             steps: runState.steps,
             toolsUsed: Array(NSOrderedSet(array: toolsUsed)) as? [String] ?? toolsUsed,
             actionBadges: Array(NSOrderedSet(array: badges)) as? [String] ?? badges,
             succeeded: succeeded,
-            citedObservationIDs: citedIDs
+            citedObservationIDs: citedIDs,
+            isCompactAction: shouldBeCompact
         )
     }
 
@@ -880,13 +904,13 @@ final class NocaAgentHarness {
                 let res = await computer.pressHotkey(stateID: obs.stateID, keys: ["cmd", "down"])
                 let step = AgentStepRecord(index: 1, controller: "computer", toolName: "press_hotkey", summary: "Scrolled to bottom", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
                 runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-                return RunResult(reply: res.ok ? "Scrolled to the bottom of \(obs.appName)." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled Bottom"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+                return RunResult(reply: res.ok ? "Scrolled to the bottom." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled Bottom"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
             }
             if lower.contains("to top") || lower.contains("to the top") || lower.contains("all the way up") {
                 let res = await computer.pressHotkey(stateID: obs.stateID, keys: ["cmd", "up"])
                 let step = AgentStepRecord(index: 1, controller: "computer", toolName: "press_hotkey", summary: "Scrolled to top", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
                 runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-                return RunResult(reply: res.ok ? "Scrolled to the top of \(obs.appName)." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled Top"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+                return RunResult(reply: res.ok ? "Scrolled to the top." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled Top"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
             }
             let dir: String
             if lower.contains("up") { dir = "up" }
@@ -897,7 +921,7 @@ final class NocaAgentHarness {
             let res = await computer.scroll(stateID: obs.stateID, direction: dir, amount: amount)
             let step = AgentStepRecord(index: 1, controller: "computer", toolName: "scroll_view", summary: "Scrolled \(dir)", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled \(dir.capitalized)"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+            return RunResult(reply: res.ok ? "Scrolled \(dir)." : res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled \(dir.capitalized)"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
         }
 
         // 2. Close active browser tab ("close tab", "close this tab", "close the current tab")
@@ -906,7 +930,7 @@ final class NocaAgentHarness {
             let res = await browser.closeTab(index: nil, browserName: bName)
             let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Closed active tab", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_1")
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Closed Tab" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"])
+            return RunResult(reply: res.ok ? "Closed tab." : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Closed Tab" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
         }
 
         // 3. List open browser tabs ("list my browser tabs", "show open tabs")
@@ -915,7 +939,7 @@ final class NocaAgentHarness {
             let res = await browser.listTabs(browserName: bName)
             let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Listed browser tabs", detail: String(res.output.prefix(120)), status: res.ok ? .succeeded : .failed, observationID: "direct_1")
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Browser Tabs" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"])
+            return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Browser Tabs" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: false)
         }
 
         // 4. Switch browser tab ("switch to tab 2", "go to tab two in Chrome", "switch two tab to Google Chrome")
@@ -925,7 +949,7 @@ final class NocaAgentHarness {
             let res = await browser.switchTab(index: tabIdx, browserName: bName)
             let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Switched to tab \(tabIdx)", detail: res.output, status: res.ok ? .succeeded : .failed, observationID: "direct_1")
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Tab \(tabIdx)" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"])
+            return RunResult(reply: res.ok ? "Switched to tab \(tabIdx)." : res.output, steps: [step], toolsUsed: ["browser_control"], actionBadges: [res.ok ? "Tab \(tabIdx)" : "Tab Error"], succeeded: res.ok, citedObservationIDs: ["direct_1"], isCompactAction: res.ok)
         }
 
         // 5. Direct keyboard shortcut ("press command t", "press command te", "press cmd shift t", "press enter")
@@ -936,7 +960,7 @@ final class NocaAgentHarness {
             let combo = keys.joined(separator: "+")
             let step = AgentStepRecord(index: 1, controller: "computer", toolName: "press_hotkey", summary: "Pressed \(combo)", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.message, steps: [step], toolsUsed: ["press_hotkey"], actionBadges: ["Shortcut · \(combo)"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+            return RunResult(reply: res.ok ? "Done · \(combo.uppercased())" : res.message, steps: [step], toolsUsed: ["press_hotkey"], actionBadges: ["Shortcut · \(combo)"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
         }
 
         // 6. Direct type text ("type hello world in search box", "type hello world and press enter", "type hello world")
@@ -944,7 +968,6 @@ final class NocaAgentHarness {
            let parsedType = Self.parseDirectTypeCommand(from: stripped) {
             let obs = await computer.observe(targetApp: targetApp, includeScreenshot: false)
             let matchedEl = computer.findBestElement(matching: parsedType.fieldHint ?? "", in: obs, preferInput: true)
-            // If user asked for browser search/address box and AX tree didn't expose it, focus address bar with Cmd+L first
             var elementID = matchedEl?.id
             if elementID == nil,
                let hint = parsedType.fieldHint?.lowercased(),
@@ -962,7 +985,8 @@ final class NocaAgentHarness {
             )
             let step = AgentStepRecord(index: 1, controller: "computer", toolName: "type_text", summary: "Typed in \(obs.appName)", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
             runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-            return RunResult(reply: res.message, steps: [step], toolsUsed: ["type_text"], actionBadges: [res.ok ? "Typed Text" : "Type Error"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+            let shortConfirm = "Typed \"\(String(parsedType.text.prefix(28)))\""
+            return RunResult(reply: res.ok ? shortConfirm : res.message, steps: [step], toolsUsed: ["type_text"], actionBadges: [res.ok ? "Typed Text" : "Type Error"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
         }
 
         // 7. Direct click button/element ("click Settings", "click the Submit button") — with Exact-Call Approval for sensitive buttons!
@@ -974,7 +998,6 @@ final class NocaAgentHarness {
             if !targetLabel.isEmpty {
                 let obs = await computer.observe(targetApp: targetApp, includeScreenshot: false)
                 if let match = computer.findBestElement(matching: targetLabel, in: obs, preferInput: false) {
-                    // Enforce NOCA Exact-Call Approval for sensitive buttons (Send, Delete, Pay, Submit, etc.)
                     if settings.agentConfirmDestructiveActions {
                         let risk = NocaSafetyPolicy.classifyElementClick(title: match.title, role: match.role)
                         if risk.risk == .requiresApproval {
@@ -989,14 +1012,14 @@ final class NocaAgentHarness {
                             if !approved {
                                 let step = AgentStepRecord(index: 1, controller: "computer", toolName: "click_element", summary: "Cancelled clicking \(match.title)", detail: "User declined approval", status: .cancelled, observationID: obs.stateID)
                                 runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-                                return RunResult(reply: "Cancelled clicking \(match.title).", steps: [step], toolsUsed: ["click_element"], actionBadges: ["Cancelled"], succeeded: false, citedObservationIDs: [obs.stateID])
+                                return RunResult(reply: "Cancelled.", steps: [step], toolsUsed: ["click_element"], actionBadges: ["Cancelled"], succeeded: false, citedObservationIDs: [obs.stateID], isCompactAction: true)
                             }
                         }
                     }
                     let res = await computer.clickElement(stateID: obs.stateID, elementID: match.id, doubleClick: false)
                     let step = AgentStepRecord(index: 1, controller: "computer", toolName: "click_element", summary: "Clicked \(match.title)", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
                     runState.steps = [step]; runState.isRunning = false; onAgentUpdate?(runState)
-                    return RunResult(reply: res.message, steps: [step], toolsUsed: ["click_element"], actionBadges: ["Clicked \(match.title)"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+                    return RunResult(reply: res.ok ? "Clicked \(match.title)." : res.message, steps: [step], toolsUsed: ["click_element"], actionBadges: ["Clicked \(match.title)"], succeeded: res.ok, citedObservationIDs: [obs.stateID], isCompactAction: res.ok)
                 }
             }
         }

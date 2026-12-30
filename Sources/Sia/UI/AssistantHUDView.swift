@@ -84,7 +84,9 @@ struct AssistantHUDView: View {
             return true
         }
         guard let entry = coordinator.latestEntry else { return false }
-        if entry.isCompactConfirmation && entry.snapshot == nil && entry.webResults.isEmpty && entry.agentSteps.isEmpty {
+        // Quick action confirmations (scroll, switch tab, close tab, hotkey, type, click, volume, etc.)
+        // ALWAYS stay in the sleek compact Sia pill — never opening a pop-up card below!
+        if entry.isCompactConfirmation && entry.snapshot == nil && entry.webResults.isEmpty {
             return false
         }
         return coordinator.phase == .speaking || !coordinator.showingCompactOnly
@@ -120,6 +122,9 @@ struct AssistantHUDView: View {
         case .acting:
             return [Color(red: 0.24, green: 0.90, blue: 0.76), Color(red: 0.14, green: 0.56, blue: 0.98)]
         case .speaking:
+            if coordinator.latestEntry?.isCompactConfirmation == true {
+                return [Color(red: 0.24, green: 0.92, blue: 0.68), Color(red: 0.14, green: 0.72, blue: 0.92)]
+            }
             return [Color(red: 0.16, green: 0.86, blue: 0.98), Color(red: 0.12, green: 0.56, blue: 0.98)]
         case .error:
             return [Color(red: 1.0, green: 0.46, blue: 0.42), Color(red: 0.98, green: 0.64, blue: 0.46)]
@@ -249,12 +254,26 @@ struct AssistantHUDView: View {
                         .id("thinking-\(status)")
                         .transition(.opacity.combined(with: .offset(y: 2)))
 
-                case .acting(let status, _, _):
-                    ShimmerStatusText(text: status)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .id("acting-\(status)")
-                        .transition(.opacity.combined(with: .offset(y: 2)))
+                case .acting(let status, let step, let maxSteps):
+                    HStack(spacing: 6) {
+                        if step > 0 {
+                            Text("\(step)/\(maxSteps)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color(red: 0.30, green: 0.94, blue: 0.78))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.24, green: 0.90, blue: 0.76).opacity(0.16))
+                                        .overlay(Capsule().strokeBorder(Color(red: 0.24, green: 0.90, blue: 0.76).opacity(0.32), lineWidth: 0.6))
+                                )
+                        }
+                        ShimmerStatusText(text: status)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .id("acting-\(step)-\(status)")
+                    .transition(.opacity.combined(with: .offset(y: 2)))
 
                 case .error(let msg):
                     Text(msg)
@@ -342,21 +361,31 @@ struct AssistantHUDView: View {
                         .frame(width: 22, height: 16)
                         .transition(.opacity)
                 } else if case .speaking = coordinator.phase, coordinator.latestEntry?.isCompactConfirmation == true {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.28, green: 0.90, blue: 0.66))
-                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    ZStack {
+                        Circle()
+                            .fill(Color(red: 0.22, green: 0.88, blue: 0.62).opacity(0.22))
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color(red: 0.30, green: 0.95, blue: 0.70).opacity(0.55), lineWidth: 0.8)
+                            )
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color(red: 0.34, green: 0.98, blue: 0.72))
+                    }
+                    .shadow(color: Color(red: 0.22, green: 0.90, blue: 0.64).opacity(0.45), radius: 6, x: 0, y: 0)
+                    .transition(.opacity.combined(with: .scale(scale: 0.72)))
                 }
             }
-            .padding(.leading, 2)
+            .padding(.leading, 3)
         }
         .padding(.leading, 7)
-        .padding(.trailing, 13)
+        .padding(.trailing, 12)
         .padding(.vertical, 6)
         .frame(minHeight: 44)
-        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.36, shadowRadius: 16))
-        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: liveTranscriptText)
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: phaseTransitionKey)
+        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.44, shadowRadius: 18))
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: liveTranscriptText)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: phaseTransitionKey)
     }
 
     // MARK: - Spotlight-Style Liquid Glass Quick Type Capsule
@@ -364,16 +393,16 @@ struct AssistantHUDView: View {
     private var quickTypePill: some View {
         HStack(spacing: 11) {
             MetalOrbView(
-                audioLevel: 0.20,
+                audioLevel: 0.22,
                 mode: 1.0,
                 isActive: coordinator.isHUDVisible
             )
-            .frame(width: 36, height: 36)
+            .frame(width: 34, height: 34)
 
-            TextField("Ask Sia anything or run a Mac command...", text: $quickTypeText)
+            TextField("Ask Sia, scroll, switch tab, or run a command…", text: $quickTypeText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5, design: .rounded))
-                .foregroundStyle(.white)
+                .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                .foregroundStyle(.white.opacity(0.98))
                 .focused($isQuickTypeFocused)
                 .onSubmit { submitQuickType() }
                 .onAppear {
@@ -384,15 +413,24 @@ struct AssistantHUDView: View {
 
             if !quickTypeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: submitQuickType) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(
-                            LinearGradient(colors: phaseAccents, startPoint: .topLeading, endPoint: .bottomTrailing)
-                        )
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 10.5, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(
+                                LinearGradient(colors: phaseAccents, startPoint: .topLeading, endPoint: .bottomTrailing)
+                            )
+                            .shadow(color: (phaseAccents.first ?? .cyan).opacity(0.45), radius: 6, x: 0, y: 1)
+                    )
                 }
                 .buttonStyle(.plain)
+                .transition(.scale(scale: 0.8).combined(with: .opacity))
             } else {
-                HUDCircleIconButton(systemName: "mic.fill", size: 26, iconSize: 11) {
+                HUDCircleIconButton(systemName: "mic.fill", size: 26, iconSize: 11, tint: phaseAccents.first ?? .cyan) {
                     coordinator.summonListening(pushToTalk: false)
                 }
                 .help("Switch to Voice")
@@ -403,11 +441,11 @@ struct AssistantHUDView: View {
             }
             .help("Dismiss (Esc)")
         }
-        .padding(.leading, 7)
-        .padding(.trailing, 12)
+        .padding(.leading, 8)
+        .padding(.trailing, 11)
         .padding(.vertical, 7)
-        .frame(width: 440, height: 52)
-        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.42, shadowRadius: 20))
+        .frame(width: 468, height: 50)
+        .modifier(LiquidGlassSurface(shape: Capsule(), accentColors: phaseAccents, tintOpacity: 0.48, shadowRadius: 22))
     }
 
     private func submitQuickType() {
