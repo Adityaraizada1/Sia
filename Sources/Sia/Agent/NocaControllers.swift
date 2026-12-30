@@ -65,21 +65,27 @@ final class NativeComputerController {
             }
         }
 
-        // Capture lightweight browser URL/title if active app is a supported browser
+        // Extract browser URL purely via Accessibility address bar if present (NEVER triggers AppleScript Automation privacy popups!)
         var browserURL: String? = nil
         var browserTitle: String? = nil
         if NativeBrowserController.isSupportedBrowser(appName: appName) {
-            if let tab = await NativeBrowserController.shared.getActiveTabState(browserName: appName) {
-                browserURL = tab.url
-                browserTitle = tab.title
+            browserTitle = windowTitle
+            if let addrField = snapshots.first(where: { el in
+                let r = el.role.lowercased()
+                let t = el.title.lowercased()
+                return (r.contains("textfield") || r.contains("combobox") || r.contains("searchfield")) &&
+                    (t.contains("address") || t.contains("location") || t.contains("url") || el.valueSnippet.contains(".") || el.valueSnippet.hasPrefix("http"))
+            }) {
+                let candidate = addrField.valueSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { browserURL = candidate }
             }
         }
 
-        // Capture OCR (and optional JPEG) via ScreenVisionService when requested or when AX tree is sparse
+        // Only capture ScreenCaptureKit screenshot/OCR when explicitly requested (NEVER trigger surprise Screen Recording popups on scroll/click/type!)
         var ocrText = ""
         var ocrLines: [ScreenOCRLine] = []
         var screenshotB64: String? = nil
-        if includeScreenshot || snapshots.count < 5 {
+        if includeScreenshot {
             let vision = await ScreenVisionService.shared.captureActiveScreen(
                 targetApp: resolvedApp,
                 fullScreen: false
@@ -89,9 +95,7 @@ final class NativeComputerController {
                 ocrLines = vision.ocrLines
                 if windowTitle.isEmpty { windowTitle = vision.windowTitle }
                 if windowFrame == .zero { windowFrame = vision.capturedFrame }
-                if includeScreenshot {
-                    screenshotB64 = vision.jpegBase64
-                }
+                screenshotB64 = vision.jpegBase64
             }
         }
 
@@ -175,6 +179,148 @@ final class NativeComputerController {
         latestObservation?.stateID
     }
 
+    func latestObservationSnapshot() -> DesktopObservation? {
+        latestObservation
+    }
+
+    /// Reliably brings a target app to the foreground (even when Sia's Quick Type bar just activated Sia)
+    /// and waits until macOS confirms it is the frontmost app before dispatching keyboard/mouse/scroll events.
+    @discardableResult
+    func activateTargetApp(pid: pid_t) async -> Bool {
+        guard pid != 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            return false
+        }
+        if AXIsProcessTrusted() {
+            let axApp = AXUIElementCreateApplication(pid)
+            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        app.unhide()
+        app.activate(options: [.activateAllWindows])
+
+        // Poll briefly so keystrokes/scrolls NEVER land on Sia before the target app finishes activating
+        for _ in 0..<12 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                try? await Task.sleep(nanoseconds: 45_000_000)
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
+    /// Finds the best matching interactive AX element in an observation for natural commands like
+    /// "click Submit" or "type hello world in search box".
+    func findBestElement(matching query: String, in obs: DesktopObservation, preferInput: Bool = false) -> AXElementSnapshot? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let qTokens = Set(q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+
+        let inputRoles: Set<String> = ["textfield", "textarea", "searchfield", "combobox", "securetextfield"]
+        let candidates = obs.elements.filter { $0.enabled }
+
+        if preferInput {
+            let inputs = candidates.filter { inputRoles.contains($0.role.lowercased()) }
+            if q.isEmpty || q == "search" || q == "search box" || q == "search bar" || q == "box" || q == "input" || q == "field" {
+                // Prefer focused input, then search/address field, then first text field
+                if let focused = inputs.first(where: { $0.focused }) { return focused }
+                if let search = inputs.first(where: {
+                    let r = $0.role.lowercased()
+                    let t = $0.title.lowercased()
+                    return r == "searchfield" || t.contains("search") || t.contains("address") || t.contains("query")
+                }) {
+                    return search
+                }
+                return inputs.first
+            }
+            // Score inputs by query match first
+            if let bestInput = scoreElements(inputs, query: q, queryTokens: qTokens) {
+                return bestInput
+            }
+        }
+
+        return scoreElements(candidates, query: q, queryTokens: qTokens)
+    }
+
+    private func scoreElements(_ elements: [AXElementSnapshot], query: String, queryTokens: Set<String>) -> AXElementSnapshot? {
+        guard !query.isEmpty else { return nil }
+        var best: (el: AXElementSnapshot, score: Int)? = nil
+        for el in elements {
+            let title = el.title.lowercased()
+            let val = el.valueSnippet.lowercased()
+            let combined = "\(title) \(val)"
+            var score = 0
+            if title == query { score += 100 }
+            else if title.contains(query) { score += 70 }
+            else if combined.contains(query) { score += 50 }
+
+            let elTokens = Set(combined.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            let overlap = queryTokens.intersection(elTokens).count
+            if overlap > 0 { score += overlap * 20 }
+
+            if score > 0 {
+                if el.actions.contains(kAXPressAction as String) || el.role.lowercased().contains("button") || el.role.lowercased().contains("link") {
+                    score += 10
+                }
+                if best == nil || score > best!.score {
+                    best = (el, score)
+                }
+            }
+        }
+        return best?.el
+    }
+
+    /// Reads open tab titles of Chrome/Safari/Arc/Brave purely via macOS Accessibility (`AXUIElement`) —
+    /// works with ZERO AppleScript Automation privacy popups!
+    func listBrowserTabsViaAccessibility(browserName: String) -> [String] {
+        guard AXIsProcessTrusted() else { return [] }
+        guard let app = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browserName) == .orderedSame
+        }) else { return [] }
+
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        guard let win = copyAXElement(axApp, attribute: kAXFocusedWindowAttribute as CFString)
+            ?? copyAXElement(axApp, attribute: kAXMainWindowAttribute as CFString)
+            ?? copyAXElementArray(axApp, attribute: kAXWindowsAttribute as CFString).first else {
+            return []
+        }
+
+        // BFS to locate AXTabGroup and read its AXRadioButton / AXTab children
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var idx = 0
+        var visited = 0
+        var tabs: [String] = []
+
+        while idx < queue.count && visited < 260 {
+            let (node, depth) = queue[idx]
+            idx += 1
+            visited += 1
+            let role = copyAXString(node, attribute: kAXRoleAttribute as CFString) ?? ""
+
+            if role == "AXTabGroup" {
+                let children = copyAXElementArray(node, attribute: kAXChildrenAttribute as CFString)
+                for child in children {
+                    let cRole = copyAXString(child, attribute: kAXRoleAttribute as CFString) ?? ""
+                    if cRole == "AXRadioButton" || cRole == "AXTab" {
+                        let t = firstNonEmpty(
+                            copyAXString(child, attribute: kAXTitleAttribute as CFString),
+                            copyAXString(child, attribute: kAXDescriptionAttribute as CFString)
+                        )
+                        if !t.isEmpty && !t.lowercased().contains("new tab") {
+                            tabs.append(t)
+                        }
+                    }
+                }
+                if !tabs.isEmpty { break }
+            }
+
+            if depth < 6 {
+                for child in copyAXElementArray(node, attribute: kAXChildrenAttribute as CFString).prefix(30) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return tabs
+    }
+
     // MARK: - Window Discovery (`/accessibility/windows`)
 
     func listOpenWindows() -> String {
@@ -220,11 +366,8 @@ final class NativeComputerController {
             guard let snap = obs.elements.first(where: { $0.id == elementID }) else {
                 return (false, false, "Element '\(elementID)' not found in observation \(stateID).")
             }
-            // Activate target app before clicking
-            if let app = NSRunningApplication(processIdentifier: obs.appPID), !app.isTerminated {
-                app.activate(options: [])
-                try? await Task.sleep(nanoseconds: 90_000_000)
-            }
+            // Activate target app cleanly before clicking
+            await activateTargetApp(pid: obs.appPID)
 
             // Prefer native semantic AXPress for single clicks when supported (more reliable than raw coordinates!)
             if !doubleClick,
@@ -251,10 +394,7 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            if let app = NSRunningApplication(processIdentifier: obs.appPID), !app.isTerminated {
-                app.activate(options: [])
-                try? await Task.sleep(nanoseconds: 80_000_000)
-            }
+            await activateTargetApp(pid: obs.appPID)
             let pt = CGPoint(x: x, y: y)
             let ok = await performMouseClick(at: pt, clicks: max(1, min(2, clicks)))
             return ok
@@ -268,28 +408,38 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            if let app = NSRunningApplication(processIdentifier: obs.appPID), !app.isTerminated {
-                app.activate(options: [])
-                try? await Task.sleep(nanoseconds: 90_000_000)
+            guard AXIsProcessTrusted() else {
+                return (false, false, "Enable Accessibility for Sia in System Settings so I can type into apps.")
             }
+            await activateTargetApp(pid: obs.appPID)
 
             if let elementID, let snap = obs.elements.first(where: { $0.id == elementID }) {
-                // Focus the element first
+                // Click element center to reliably focus Chrome/Electron/native input boxes
+                _ = await performMouseClick(at: snap.frame.centerPoint, clicks: 1)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+
+                // Try native AXValue only if keyboard typing isn't preferred; actually unicode CGEvent works
+                // reliably in Chrome/Safari/Slack/VS Code AND native inputs!
+                let typed = postUnicodeString(text)
+                if typed {
+                    if pressEnter {
+                        try? await Task.sleep(nanoseconds: 70_000_000)
+                        postKeyCombo(keyCode: 36, flags: [])
+                    }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    return (true, false, "Typed \"\(String(text.prefix(60)))\" into [\(elementID)] \"\(snap.title)\"\(pressEnter ? " and pressed Enter" : "").")
+                }
+                // Secondary fallback: AXValue direct assignment
                 if let axElement = retainedElements[stateID]?[elementID] {
                     _ = AXUIElementSetAttributeValue(axElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    let setErr = AXUIElementSetAttributeValue(axElement, kAXValueAttribute as CFString, text as CFTypeRef)
-                    if setErr == .success {
+                    if AXUIElementSetAttributeValue(axElement, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
                         if pressEnter {
                             try? await Task.sleep(nanoseconds: 70_000_000)
-                            postKeyCombo(keyCode: 36, flags: []) // Return
+                            postKeyCombo(keyCode: 36, flags: [])
                         }
-                        try? await Task.sleep(nanoseconds: 140_000_000)
-                        return (true, false, "Entered text into [\(elementID)] \"\(snap.title)\"\(pressEnter ? " and pressed Enter" : "").")
+                        return (true, false, "Entered text into [\(elementID)] \"\(snap.title)\".")
                     }
                 }
-                // Fallback: click element center then type
-                _ = await performMouseClick(at: snap.frame.centerPoint, clicks: 1)
-                try? await Task.sleep(nanoseconds: 90_000_000)
             }
 
             let typed = postUnicodeString(text)
@@ -297,7 +447,7 @@ final class NativeComputerController {
                 try? await Task.sleep(nanoseconds: 70_000_000)
                 postKeyCombo(keyCode: 36, flags: [])
             }
-            try? await Task.sleep(nanoseconds: 140_000_000)
+            try? await Task.sleep(nanoseconds: 120_000_000)
             return typed
                 ? (true, false, "Typed \"\(String(text.prefix(60)))\"\(pressEnter ? " and pressed Enter" : "").")
                 : (false, false, "Failed to inject keyboard text (check macOS Accessibility permission).")
@@ -309,13 +459,13 @@ final class NativeComputerController {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
+            guard AXIsProcessTrusted() else {
+                return (false, false, "Enable Accessibility for Sia in System Settings so I can send keyboard shortcuts.")
+            }
             guard !keys.isEmpty else {
                 return (false, false, "No keys provided for hotkey.")
             }
-            if let app = NSRunningApplication(processIdentifier: obs.appPID), !app.isTerminated {
-                app.activate(options: [])
-                try? await Task.sleep(nanoseconds: 80_000_000)
-            }
+            await activateTargetApp(pid: obs.appPID)
             var flags: CGEventFlags = []
             var primaryKeyCode: CGKeyCode? = nil
             for raw in keys {
@@ -334,43 +484,76 @@ final class NativeComputerController {
             }
             postKeyCombo(keyCode: code, flags: flags)
             try? await Task.sleep(nanoseconds: 160_000_000)
-            return (true, false, "Pressed shortcut \(keys.joined(separator: "+")).")
+            return (true, false, "Pressed \(keys.joined(separator: "+")) in \(obs.appName).")
         }
     }
 
-    func scroll(stateID: String, direction: String, amount: Int = 5) async -> (ok: Bool, stale: Bool, message: String) {
+    func scroll(stateID: String, direction: String, amount: Int = 8) async -> (ok: Bool, stale: Bool, message: String) {
         switch verifyObservationStillCurrent(expectedStateID: stateID) {
         case .failure(let err):
             return (false, true, err.reason)
         case .success(let obs):
-            if let app = NSRunningApplication(processIdentifier: obs.appPID), !app.isTerminated {
-                app.activate(options: [])
-                try? await Task.sleep(nanoseconds: 70_000_000)
+            guard AXIsProcessTrusted() else {
+                return (false, false, "Enable Accessibility for Sia in System Settings so I can scroll pages.")
             }
-            let clamped = max(1, min(20, amount))
-            let dy: Int32
-            let dx: Int32
-            switch direction.lowercased() {
-            case "up": (dx, dy) = (0, Int32(clamped))
-            case "down": (dx, dy) = (0, -Int32(clamped))
-            case "left": (dx, dy) = (Int32(clamped), 0)
-            case "right": (dx, dy) = (-Int32(clamped), 0)
-            default: (dx, dy) = (0, -Int32(clamped))
+            onToggleHUDClickThrough?(true)
+            defer { onToggleHUDClickThrough?(false) }
+
+            await activateTargetApp(pid: obs.appPID)
+
+            // Pick a safe scroll point in the middle-lower body of the active window (well below Sia's top-center HUD!)
+            let scrollPoint: CGPoint
+            if obs.windowFrame.width > 120 && obs.windowFrame.height > 120 {
+                scrollPoint = CGPoint(
+                    x: CGFloat(obs.windowFrame.x) + CGFloat(obs.windowFrame.width) * 0.5,
+                    y: CGFloat(obs.windowFrame.y) + CGFloat(obs.windowFrame.height) * 0.58
+                )
+            } else if let screen = NSScreen.main?.frame {
+                scrollPoint = CGPoint(x: screen.midX, y: screen.midY)
+            } else {
+                scrollPoint = CGPoint(x: 700, y: 500)
             }
 
-            // Move cursor to center of target window before scrolling so scroll lands in the right pane
-            if obs.windowFrame.width > 0 && obs.windowFrame.height > 0 {
-                let center = obs.windowFrame.centerPoint
-                if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: center, mouseButton: .left) {
-                    move.post(tap: .cghidEventTap)
+            guard let source = CGEventSource(stateID: .hidSystemState) else {
+                return (false, false, "Failed to initialize HID event source for scrolling.")
+            }
+
+            if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: scrollPoint, mouseButton: .left) {
+                move.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(nanoseconds: 55_000_000)
+
+            let dir = direction.lowercased()
+            let ticks = max(4, min(28, amount + 4))
+            let pxPerTick: Int32 = 58
+            let dy: Int32
+            let dx: Int32
+            switch dir {
+            case "up": (dx, dy) = (0, pxPerTick)
+            case "down": (dx, dy) = (0, -pxPerTick)
+            case "left": (dx, dy) = (pxPerTick, 0)
+            case "right": (dx, dy) = (-pxPerTick, 0)
+            default: (dx, dy) = (0, -pxPerTick)
+            }
+
+            // Smooth trackpad-like multi-tick pixel scroll burst (works reliably in Chrome, Safari, Arc, VS Code, PDF, Finder!)
+            for _ in 0..<ticks {
+                if let ev = CGEvent(
+                    scrollWheelEvent2Source: source,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: dy,
+                    wheel2: dx,
+                    wheel3: 0
+                ) {
+                    ev.location = scrollPoint
+                    ev.post(tap: .cghidEventTap)
                 }
+                try? await Task.sleep(nanoseconds: 12_000_000)
             }
-            guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
-                return (false, false, "Failed to create scroll event.")
-            }
-            ev.post(tap: .cghidEventTap)
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            return (true, false, "Scrolled \(direction) by \(clamped) lines.")
+
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return (true, false, "Scrolled \(dir) in \(obs.appName).")
         }
     }
 
@@ -517,7 +700,8 @@ final class NativeComputerController {
             "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
             "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
             "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51,
-            "escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126
+            "escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+            "pageup": 116, "pagedown": 121, "home": 115, "end": 119
         ]
         return map[key]
     }
@@ -662,8 +846,19 @@ final class NativeBrowserController: @unchecked Sendable {
         )
     }
 
-    func listTabs(browserName: String? = nil) async -> String {
+    func listTabs(browserName: String? = nil) async -> (ok: Bool, output: String) {
         let browser = resolveRunningBrowser(preferred: browserName)
+
+        // 1. Try pure Accessibility tab inspection FIRST (zero AppleScript Automation privacy popups!)
+        let axTabs = await MainActor.run {
+            NativeComputerController.shared.listBrowserTabsViaAccessibility(browserName: browser)
+        }
+        if !axTabs.isEmpty {
+            let numbered = axTabs.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            return (true, "\(browser) tabs (\(axTabs.count)):\n\(numbered)")
+        }
+
+        // 2. Fallback to AppleScript tab inspection (returns full URLs when Automation permission is granted)
         let script: String
         if browser == "Safari" {
             script = """
@@ -696,15 +891,42 @@ final class NativeBrowserController: @unchecked Sendable {
         }
         let res = await MacSystemInspector.shared.runProcessAsync("/usr/bin/osascript", arguments: ["-e", script])
         if res.exitCode != 0 {
-            return "Couldn't inspect \(browser) tabs (grant Automation permission for \(browser) in System Settings)."
+            return (false, "Couldn't inspect \(browser) tabs — make sure \(browser) is open and Accessibility or Automation is enabled in System Settings.")
         }
         let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return out.isEmpty ? "No open tabs in \(browser)." : "\(browser) tabs:\n\(out)"
+        return (true, out.isEmpty ? "No open tabs in \(browser)." : "\(browser) tabs:\n\(out)")
     }
 
-    func switchTab(index: Int, browserName: String? = nil) async -> String {
+    func switchTab(index: Int, browserName: String? = nil) async -> (ok: Bool, output: String) {
         let browser = resolveRunningBrowser(preferred: browserName)
         let safeIdx = max(1, index)
+
+        // 1. Fast, zero-Automation-popup shortcut for tabs 1..8 (works in Chrome, Safari, Arc, Brave, Edge!)
+        if safeIdx <= 8, AXIsProcessTrusted() {
+            let switchedViaShortcut: (Bool, String) = await MainActor.run {
+                guard let app = NSWorkspace.shared.runningApplications.first(where: {
+                    ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+                }) else {
+                    return (false, "")
+                }
+                return (true, app.localizedName ?? browser)
+            }
+            if switchedViaShortcut.0 {
+                let obs = await MainActor.run { NativeComputerController.shared }
+                let snap = await obs.observe(
+                    targetApp: NSWorkspace.shared.runningApplications.first(where: {
+                        ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+                    }),
+                    includeScreenshot: false
+                )
+                let keyRes = await obs.pressHotkey(stateID: snap.stateID, keys: ["cmd", "\(safeIdx)"])
+                if keyRes.ok {
+                    return (true, "Switched to tab \(safeIdx) in \(browser).")
+                }
+            }
+        }
+
+        // 2. Fallback to AppleScript (supports tab index > 8 when Automation is enabled)
         let script: String
         if browser == "Safari" {
             script = """
@@ -730,11 +952,28 @@ final class NativeBrowserController: @unchecked Sendable {
             """
         }
         let res = await MacSystemInspector.shared.runProcessAsync("/usr/bin/osascript", arguments: ["-e", script])
-        return res.exitCode == 0 ? res.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "Couldn't switch tab in \(browser)."
+        return res.exitCode == 0
+            ? (true, res.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+            : (false, "Couldn't switch to tab \(safeIdx) in \(browser).")
     }
 
-    func closeTab(index: Int?, browserName: String? = nil) async -> String {
+    func closeTab(index: Int?, browserName: String? = nil) async -> (ok: Bool, output: String) {
         let browser = resolveRunningBrowser(preferred: browserName)
+
+        // 1. For closing the current tab (no specific index), Cmd+W via Accessibility needs ZERO Automation popups!
+        if index == nil, AXIsProcessTrusted(),
+           let app = NSWorkspace.shared.runningApplications.first(where: {
+               ($0.localizedName ?? "").localizedCaseInsensitiveCompare(browser) == .orderedSame
+           }) {
+            let computer = await MainActor.run { NativeComputerController.shared }
+            let snap = await computer.observe(targetApp: app, includeScreenshot: false)
+            let keyRes = await computer.pressHotkey(stateID: snap.stateID, keys: ["cmd", "w"])
+            if keyRes.ok {
+                return (true, "Closed the active tab in \(browser).")
+            }
+        }
+
+        // 2. Fallback to AppleScript
         let script: String
         if browser == "Safari" {
             if let index {
@@ -750,7 +989,9 @@ final class NativeBrowserController: @unchecked Sendable {
             }
         }
         let res = await MacSystemInspector.shared.runProcessAsync("/usr/bin/osascript", arguments: ["-e", script])
-        return res.exitCode == 0 ? "Closed tab in \(browser)." : "Couldn't close tab in \(browser)."
+        return res.exitCode == 0
+            ? (true, "Closed tab in \(browser).")
+            : (false, "Couldn't close tab in \(browser).")
     }
 
     func navigate(url rawURL: String, browserName: String? = nil) async -> String {
@@ -815,15 +1056,28 @@ final class NativeTerminalController: @unchecked Sendable {
     }
 
     func resolvePath(_ raw: String) -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         if trimmed.isEmpty || trimmed == "~" {
-            return FileManager.default.homeDirectoryForCurrentUser
+            return home
+        }
+        // Auto-correct hallucinated model home directories like "/Users/sia/Downloads" or "/Users/user/Desktop"
+        let hallucinatedPrefixes = ["/Users/sia", "/Users/user", "/Users/username", "/Users/yourname", "/home/user"]
+        for bad in hallucinatedPrefixes {
+            if trimmed.lowercased() == bad.lowercased() {
+                return home
+            }
+            if trimmed.lowercased().hasPrefix(bad.lowercased() + "/") {
+                let suffix = String(trimmed.dropFirst(bad.count + 1))
+                return home.appendingPathComponent(suffix).standardizedFileURL
+            }
         }
         let expanded = (trimmed as NSString).expandingTildeInPath
         if expanded.hasPrefix("/") {
             return URL(fileURLWithPath: expanded).standardizedFileURL
         }
-        return FileManager.default.homeDirectoryForCurrentUser
+        return home
             .appendingPathComponent(expanded)
             .standardizedFileURL
     }

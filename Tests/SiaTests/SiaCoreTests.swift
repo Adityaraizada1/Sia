@@ -287,5 +287,54 @@ final class SiaCoreTests: XCTestCase {
         )
         XCTAssertTrue(accepted.satisfied)
         XCTAssertEqual(accepted.citedObservationIDs, ["obs_2_deadbeef"])
+
+        // Must REJECT completion if the last real action failed (even if initial observe_screen succeeded!)
+        let failedAction = AgentEvidenceRecord(
+            stepIndex: 1,
+            observationID: "obs_3_33f07508",
+            controller: "computer",
+            toolName: "type_text",
+            summary: "Typing text",
+            succeeded: false,
+            evidenceSnippet: "STALE_STATE",
+            timestamp: Date()
+        )
+        let rejectedAfterFail = NocaSafetyPolicy.validateEvidenceGatedCompletion(
+            citedObservationIDs: ["obs_2_deadbeef"],
+            ledger: [evidence, failedAction],
+            summary: "Successfully typed hello world!"
+        )
+        XCTAssertFalse(rejectedAfterFail.satisfied)
+    }
+
+    func testRealWorldAgentVoiceAndFallbackParsers() {
+        // Real prompts observed in Sia history.json
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Scroll down the page"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Scroll down pages"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Switch two tab to Google Chrome"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Type hello World in search box"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Press command Te"))
+
+        XCTAssertEqual(NocaAgentHarness.extractSpokenTabIndex(from: "switch two tab to google chrome"), 2)
+        XCTAssertEqual(NocaAgentHarness.extractSpokenTabIndex(from: "go to tab 3"), 3)
+        XCTAssertEqual(NocaAgentHarness.parseSpokenHotkey(from: "Press command Te"), ["cmd", "t"])
+        XCTAssertEqual(NocaAgentHarness.parseSpokenHotkey(from: "Press command shift t"), ["cmd", "shift", "t"])
+
+        let typed = NocaAgentHarness.parseDirectTypeCommand(from: "Type hello World in search box")
+        XCTAssertEqual(typed?.text, "hello World")
+        XCTAssertEqual(typed?.fieldHint, "search box")
+        XCTAssertEqual(typed?.pressEnter, true)
+
+        // Raw finish_task{...} output from 1.5B models must parse cleanly and never leak JSON
+        let rawLeak = #"finish_task{"cited_observation_ids":["obs_2_049eabe8"],"summary":"Successfully scrolled down the page."}"#
+        let parsedCall = NocaAgentHarness.parseFallbackToolCall(from: rawLeak)
+        XCTAssertEqual(parsedCall?.function.name, "finish_task")
+        XCTAssertEqual(parsedCall?.function.arguments?["summary"]?.stringValue, "Successfully scrolled down the page.")
+        XCTAssertEqual(NocaAgentHarness.cleanSpokenSummary(rawLeak), "Successfully scrolled down the page.")
+
+        // Hallucinated /Users/sia/Downloads must remap to actual user home directory
+        let resolved = NativeTerminalController.shared.resolvePath("/Users/sia/Downloads")
+        let expected = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").standardizedFileURL
+        XCTAssertEqual(resolved, expected)
     }
 }

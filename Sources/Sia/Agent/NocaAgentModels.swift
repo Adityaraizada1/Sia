@@ -269,8 +269,9 @@ enum NocaSafetyPolicy {
     }
 
     /// Validates evidence-gated completion (mirrors NOCA's Evidence-Gated Completion invariant):
-    /// A task that performed actions or claims success MUST cite at least one valid recorded observation ID
-    /// from the live execution ledger.
+    /// 1. A task MUST cite at least one valid recorded observation ID from the live execution ledger.
+    /// 2. If a mutating action was attempted and FAILED (or was rejected/stale) without a subsequent
+    ///    succeeded action, the harness MUST reject a claimed success (prevents LLM hallucinated success!).
     static func validateEvidenceGatedCompletion(
         citedObservationIDs: [String],
         ledger: [AgentEvidenceRecord],
@@ -298,11 +299,21 @@ enum NocaSafetyPolicy {
             )
         }
 
+        // Check if the most recent non-observation tool call failed without recovery
+        let actionRecords = ledger.filter { $0.toolName != "observe_screen" }
+        if let lastAction = actionRecords.last, !lastAction.succeeded {
+            return AssessorVerdict(
+                satisfied: false,
+                citedObservationIDs: matched,
+                summary: trimmedSummary,
+                missingRequirements: ["The last action '\(lastAction.toolName)' failed (\(lastAction.evidenceSnippet.prefix(120))). Fix and retry using the reconciled observation, or explain the failure truthfully."]
+            )
+        }
+
         // If the model didn't explicitly pass IDs (common on smaller local Ollama models),
-        // require at least one succeeded verification/observation record after the last mutation.
+        // require at least one succeeded verification/observation record.
         if matched.isEmpty {
-            let lastSucceeded = ledger.last(where: { $0.succeeded })
-            if let last = lastSucceeded {
+            if let last = ledger.last(where: { $0.succeeded }) {
                 return AssessorVerdict(
                     satisfied: true,
                     citedObservationIDs: [last.observationID],

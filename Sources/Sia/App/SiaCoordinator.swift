@@ -568,6 +568,8 @@ final class SiaCoordinator: ObservableObject {
         synthesizer.stop()
         voiceEngine.stopListeningForProcessing()
         isTypingMode = false
+        // Yield key focus back so computer-use actions (scroll/type/hotkey) target the user's app cleanly
+        hudPanel?.resignKey()
         handleSubmittedQuery(trimmed)
     }
 
