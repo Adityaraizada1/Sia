@@ -18,10 +18,14 @@ import soundfile as sf
 from kokoro_onnx import Kokoro
 
 try:
+    import mlx.core as mx
     from parakeet_mlx import from_pretrained as parakeet_from_pretrained
+    from parakeet_mlx.audio import get_logmel
     PARAKEET_INSTALLED = True
 except Exception:
+    mx = None
     parakeet_from_pretrained = None
+    get_logmel = None
     PARAKEET_INSTALLED = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -109,10 +113,9 @@ def load_parakeet_model(model_id: str):
         loaded = parakeet_from_pretrained(model_id)
         # Warm up MLX graph with 0.4s silence so first real voice command finishes in <100ms
         try:
-            dummy = np.zeros(int(16000 * 0.4), dtype=np.float32)
-            with loaded.transcribe_stream() as tr:
-                tr.add_audio(dummy)
-                _ = tr.result
+            dummy = mx.zeros((int(16000 * 0.4),), dtype=mx.float32)
+            mel = get_logmel(dummy, loaded.preprocessor_config)
+            _ = loaded.generate(mel)
         except Exception as warm_exc:
             print(f"[Sia STT] Warmup note: {warm_exc}", flush=True)
 
@@ -161,12 +164,16 @@ def transcribe_pcm_float32(raw_bytes: bytes, sample_rate: int) -> tuple[str, int
         if 0.002 < peak < 0.25:
             audio_16k = np.clip(audio_16k * (0.45 / peak), -1.0, 1.0)
 
-        # Transcribe in-memory with zero disk I/O / zero ffmpeg overhead
-        with model.transcribe_stream() as transcriber:
-            chunk_size = int(target_sr) * 8
-            for offset in range(0, len(audio_16k), chunk_size):
-                transcriber.add_audio(audio_16k[offset : offset + chunk_size])
-            result = transcriber.result
+        minimum_samples = int(getattr(getattr(model, "preprocessor_config", None), "hop_length", 160))
+        if len(audio_16k) < minimum_samples:
+            return "", 0
+
+        # Full-utterance in-memory inference on Apple Silicon Metal (zero disk/ffmpeg overhead)
+        # Note: get_logmel requires float32 input because it views complex64 STFT bins as original_dtype.
+        audio_mx = mx.array(audio_16k, dtype=mx.float32)
+        mel = get_logmel(audio_mx, model.preprocessor_config)
+        results = model.generate(mel)
+        result = results[0] if results else None
         text = (getattr(result, "text", "") or "").strip()
 
     latency_ms = int((time.time() - t0) * 1000)

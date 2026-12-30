@@ -871,7 +871,7 @@ final class AudioVoiceEngine: ObservableObject {
         let core = settings.coreWakeName
         if normWord == core { return true }
         if core == "sia" {
-            let directAlts: Set<String> = ["sia", "siya", "siah", "sya", "seia", "shia", "shiya", "shea", "sira", "syra", "zia", "thea", "tia"]
+            let directAlts: Set<String> = ["sia", "siya", "siah", "sya", "seia", "shia", "shiya", "shea", "sira", "syra", "zia", "thea", "tia", "heysia", "hayesia", "haisia", "heysiya"]
             if settings.instantNameWake && directAlts.contains(normWord) {
                 return true
             }
