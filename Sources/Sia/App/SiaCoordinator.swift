@@ -21,6 +21,8 @@ final class SiaCoordinator: ObservableObject {
     @Published var globalHotkeyActive: Bool = false
     @Published var pendingConfirmation: PendingConfirmation? = nil
     @Published var isFollowUpListening: Bool = false
+    @Published var activeAgentRun: AgentRunState? = nil
+    @Published var isMenuPopoverOpen: Bool = false
 
     let settings = SiaSettings.shared
     let permissions = PermissionsManager.shared
@@ -40,6 +42,8 @@ final class SiaCoordinator: ObservableObject {
     private var isHUDHovered: Bool = false
     private var isHUDInputFocused: Bool = false
     private var currentTask: Task<Void, Never>?
+    private var queryGeneration: Int = 0
+    private var agentConfirmationContinuation: CheckedContinuation<Bool, Never>?
     private var cancellables = Set<AnyCancellable>()
     private let historyFileURL: URL
 
@@ -262,6 +266,9 @@ final class SiaCoordinator: ObservableObject {
         guard hudPanel == nil else { return }
         let view = AssistantHUDView(coordinator: self)
         hudPanel = FloatingHUDPanel(rootView: AnyView(view))
+        NativeComputerController.shared.onToggleHUDClickThrough = { [weak self] enabled in
+            self?.hudPanel?.setClickThrough(enabled)
+        }
     }
 
     // MARK: - User Interactions
@@ -272,11 +279,29 @@ final class SiaCoordinator: ObservableObject {
             dismissHUD()
         case .speaking:
             summonListening(pushToTalk: false)
-        case .thinking:
-            currentTask?.cancel()
+        case .thinking, .acting:
+            stopActiveAgent()
             summonListening(pushToTalk: false)
         case .idle, .error:
             summonListening(pushToTalk: false)
+        }
+    }
+
+    /// Immediately aborts any running Computer-Use Agent task, child shell process, or mid-run confirmation.
+    func stopActiveAgent() {
+        queryGeneration &+= 1
+        currentTask?.cancel()
+        currentTask = nil
+        NativeTerminalController.shared.terminateActiveProcess()
+        if let cont = agentConfirmationContinuation {
+            agentConfirmationContinuation = nil
+            cont.resume(returning: false)
+        }
+        pendingConfirmation = nil
+        if var run = activeAgentRun, run.isRunning {
+            run.isRunning = false
+            run.currentStatus = "Stopped"
+            activeAgentRun = run
         }
     }
 
@@ -354,9 +379,20 @@ final class SiaCoordinator: ObservableObject {
         voiceEngine.stopListeningForProcessing()
         synthesizer.stop()
 
+        // If an autonomous NOCA agent step is paused awaiting exact-call approval, resume it cleanly!
+        if let cont = agentConfirmationContinuation {
+            agentConfirmationContinuation = nil
+            cont.resume(returning: true)
+            return
+        }
+
+        currentTask?.cancel()
+        let gen = queryGeneration &+ 1
+        queryGeneration = gen
         currentTask = Task { [weak self] in
             guard let self else { return }
             let result = await self.brain.executeConfirmedAction(confirmation)
+            guard !Task.isCancelled, self.queryGeneration == gen else { return }
             self.finishBrainResult(prompt: confirmation.confirmLabel, entryID: UUID(), result: result, startedStreamingSpeech: false)
         }
     }
@@ -368,9 +404,16 @@ final class SiaCoordinator: ObservableObject {
         voiceEngine.stopListeningForProcessing()
         synthesizer.stop()
 
+        // If an autonomous NOCA agent step is paused awaiting exact-call approval, deny and resume!
+        if let cont = agentConfirmationContinuation {
+            agentConfirmationContinuation = nil
+            cont.resume(returning: false)
+            return
+        }
+
         let entry = ConversationEntry(
             userPrompt: "Cancelled",
-            assistantReply: "Cancelled. Nothing was deleted.",
+            assistantReply: "Cancelled. Nothing was changed.",
             actionBadges: ["Cancelled"],
             isCompactConfirmation: true,
             quickDismissDelay: 1.4
@@ -556,13 +599,14 @@ final class SiaCoordinator: ObservableObject {
 
     func dismissHUD() {
         cancelAllTimers()
-        currentTask?.cancel()
+        stopActiveAgent()
         synthesizer.stop()
         isHUDHovered = false
         isHUDInputFocused = false
         isTypingMode = false
         isFollowUpListening = false
         pendingConfirmation = nil
+        activeAgentRun = nil
         pendingQuickDismissDelay = nil
         phase = .idle
         showingCompactOnly = true
@@ -643,11 +687,14 @@ final class SiaCoordinator: ObservableObject {
         showingCompactOnly = true
         pendingQuickDismissDelay = nil
         lastResponseSuppressedFollowUp = false
+        activeAgentRun = nil
         phase = .thinking(status: "Thinking")
         presentHUD(expanded: false)
 
         let entryID = UUID()
         let capturedTargetApp = lastExternalApp
+        let gen = queryGeneration &+ 1
+        queryGeneration = gen
         var startedStreamingSpeech = false
 
         currentTask = Task { [weak self] in
@@ -656,16 +703,16 @@ final class SiaCoordinator: ObservableObject {
             let result = await self.brain.process(
                 userPrompt: prompt,
                 targetApp: capturedTargetApp,
-                onStatusUpdate: { status in
+                onStatusUpdate: { [weak self] status in
                     Task { @MainActor in
-                        guard !Task.isCancelled else { return }
+                        guard let self, self.queryGeneration == gen else { return }
                         if case .thinking = self.phase {
                             self.phase = .thinking(status: status)
                         }
                     }
                 },
-                onPartialReply: { partialText, badges, snap, webResults, webURL in
-                    guard !Task.isCancelled else { return }
+                onPartialReply: { [weak self] partialText, badges, snap, webResults, webURL in
+                    guard let self, !Task.isCancelled, self.queryGeneration == gen else { return }
                     let liveEntry = ConversationEntry(
                         id: entryID,
                         timestamp: Date(),
@@ -686,8 +733,8 @@ final class SiaCoordinator: ObservableObject {
                         self.presentHUD(expanded: true, hasRichContent: snap != nil || !webResults.isEmpty)
                     }
                 },
-                onCompleteSentence: self.settings.speakResponses ? { sentence in
-                    guard !Task.isCancelled else { return }
+                onCompleteSentence: self.settings.speakResponses ? { [weak self] sentence in
+                    guard let self, !Task.isCancelled, self.queryGeneration == gen else { return }
                     if !startedStreamingSpeech {
                         startedStreamingSpeech = true
                         AudioDuckingManager.shared.prepareForSiaSpeech()
@@ -695,10 +742,56 @@ final class SiaCoordinator: ObservableObject {
                         self.voiceEngine.startBargeInMonitor()
                     }
                     self.synthesizer.enqueueSentence(sentence)
-                } : nil
+                } : nil,
+                onAgentUpdate: { [weak self] runState in
+                    guard let self, !Task.isCancelled, self.queryGeneration == gen else { return }
+                    self.cancelAllTimers()
+                    self.activeAgentRun = runState
+                    if runState.isRunning {
+                        self.phase = .acting(
+                            status: runState.currentStatus,
+                            step: runState.currentStep,
+                            maxSteps: runState.maxSteps
+                        )
+                        // Show compact non-intrusive live pill while acting so desktop stays visible,
+                        // expanding automatically if a confirmation is requested or once finished.
+                        if self.pendingConfirmation == nil && self.showingCompactOnly {
+                            self.presentHUD(expanded: false)
+                        }
+                    }
+                },
+                onRequestConfirmation: { [weak self] confirmation in
+                    guard let self, !Task.isCancelled, self.queryGeneration == gen else { return false }
+                    self.cancelAllTimers()
+                    self.pendingConfirmation = confirmation
+                    let liveEntry = ConversationEntry(
+                        id: entryID,
+                        timestamp: Date(),
+                        userPrompt: prompt,
+                        assistantReply: "Approval needed before continuing: \(confirmation.detail)",
+                        actionBadges: ["Exact-Call Approval"],
+                        agentSteps: self.activeAgentRun?.steps ?? [],
+                        isStreaming: false
+                    )
+                    self.latestEntry = liveEntry
+                    self.showingCompactOnly = false
+                    self.phase = .speaking
+                    self.presentHUD(expanded: true, hasRichContent: true)
+
+                    if self.settings.speakResponses {
+                        AudioDuckingManager.shared.prepareForSiaSpeech()
+                        self.synthesizer.speak("\(confirmation.title) Say yes to approve, or cancel.")
+                    } else if self.permissions.microphoneGranted && self.permissions.speechRecognitionGranted {
+                        self.beginFollowUpWindow(timeout: 8.0)
+                    }
+
+                    return await withCheckedContinuation { continuation in
+                        self.agentConfirmationContinuation = continuation
+                    }
+                }
             )
 
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, self.queryGeneration == gen else {
                 if startedStreamingSpeech { self.synthesizer.stop() }
                 return
             }
@@ -728,6 +821,7 @@ final class SiaCoordinator: ObservableObject {
             snapshot: result.snapshot,
             webResults: result.webResults,
             webSearchURL: result.webSearchURL,
+            agentSteps: result.agentSteps,
             usedOfflineFallback: result.usedOfflineFallback,
             isStreaming: false,
             isCompactConfirmation: result.isCompactConfirmation,
@@ -737,6 +831,9 @@ final class SiaCoordinator: ObservableObject {
         )
         self.latestEntry = finalEntry
         self.pendingConfirmation = result.pendingConfirmation
+        if result.agentSteps.isEmpty {
+            self.activeAgentRun = nil
+        }
         self.lastResponseSuppressedFollowUp = result.suppressFollowUp || result.isCompactConfirmation
         self.history.insert(finalEntry, at: 0)
         if self.history.count > 50 {
@@ -744,7 +841,7 @@ final class SiaCoordinator: ObservableObject {
         }
         self.saveHistory()
 
-        let hasRich = result.snapshot != nil || !result.webResults.isEmpty || result.pendingConfirmation != nil
+        let hasRich = result.snapshot != nil || !result.webResults.isEmpty || !result.agentSteps.isEmpty || result.pendingConfirmation != nil
         let useCompactCaption = result.isCompactConfirmation && !hasRich
         self.pendingQuickDismissDelay = result.quickDismissDelay
         self.showingCompactOnly = useCompactCaption

@@ -92,16 +92,30 @@ enum SiaIntentParsers {
         guard totalSeconds >= 1 else { return nil }
 
         var label = "Timer"
+        // Strip duration phrases before extracting the human label so
+        // "Set a timer for coffee for 5 minutes" yields "coffee" instead of "coffee for 5 minutes".
+        let durationRemoved = prompt
+            .replacingOccurrences(
+                of: #"(?i)\b(?:for\s+|in\s+)?(?:half\s+an?\s+hour|an?\s+(?:hour|minute)|\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)(?:\s+(?:and\s+)?\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec))*)\b"#,
+                with: " ",
+                options: .regularExpression
+            )
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         let labelPatterns = [
+            #"(?i)\bcalled\s+(.+)$"#,
+            #"(?i)\bnamed\s+(.+)$"#,
             #"(?i)\bto\s+(.+)$"#,
-            #"(?i)\bfor\s+(?!\d)(.+?)(?:\s+timer)?$"#,
-            #"(?i)\bcalled\s+(.+)$"#
+            #"(?i)\bfor\s+(?!\d)(.+?)(?:\s+timer)?$"#
         ]
         for pat in labelPatterns {
             if let lRegex = try? NSRegularExpression(pattern: pat),
-               let m = lRegex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
-               let r = Range(m.range(at: 1), in: prompt) {
-                let candidate = String(prompt[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+               let m = lRegex.firstMatch(in: durationRemoved, range: NSRange(durationRemoved.startIndex..., in: durationRemoved)),
+               let r = Range(m.range(at: 1), in: durationRemoved) {
+                let candidate = String(durationRemoved[r])
+                    .replacingOccurrences(of: #"(?i)\s+timer$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
                 if !candidate.isEmpty && candidate.lowercased() != "timer" && candidate.range(of: #"^\d"#, options: .regularExpression) == nil {
                     label = candidate
                     break
@@ -202,6 +216,12 @@ enum SiaIntentParsers {
             return true
         }
 
+        // Let explicit selected-text editing/rewriting queries go to SelectedTextService first
+        // (which automatically falls back to Screen Vision if nothing is highlighted).
+        if looksLikeSelectedTextQuery(prompt) {
+            return false
+        }
+
         // Flexible verb + (the/this/my/current/active) + screen/window/article/page/tab/document/code/etc.
         let visionRegex = #"(?i)\b(?:summarize|summarise|explain|describe|read|analyze|analyse|check|inspect|review|translate|tldr|tl;dr|what(?:'s| is)\s+(?:in|on)|tell me about|walk me through)\s+(?:the\s+|this\s+|my\s+|current\s+|active\s+|open\s+|front\s+)*(?:window|article|page|webpage|web page|screen|display|tab|browser|document|doc|pdf|email|mail|post|blog|code|terminal|console|error|warning|chart|graph|diagram|slide|image|picture|photo)\b"#
         if lower.range(of: visionRegex, options: .regularExpression) != nil {
@@ -249,7 +269,7 @@ enum SiaIntentParsers {
         }
         let inlinePatterns = [
             #"^(?:rewrite|rephrase|polish|improve|shorten|expand|simplify|proofread|fix grammar in|fix the grammar in|make)\s+(?:this|it)\b"#,
-            #"^(?:translate|summarize|explain|reply to|respond to|draft a reply to)\s+(?:this|this text|this email|this message|this paragraph|this code)\b"#,
+            #"^(?:translate|summarize|explain|reply to|respond to|draft a reply to)\s+(?:this\s+(?:text|email|message|paragraph|code|document)|this(?!\s+(?:page|webpage|web\s+page|article|window|screen|tab|slide|chart|graph|diagram|error|image|photo)))\b"#,
             #"^make\s+this\s+(?:more\s+)?(?:professional|formal|casual|concise|shorter|longer|polite|friendly|clearer)\b"#
         ]
         for pat in inlinePatterns {
@@ -298,14 +318,16 @@ enum SiaIntentParsers {
 
         // 2. Complete an Apple Reminder
         let completePatterns = [
-            #"(?i)^(?:mark|complete|check off|finish)\s+(?:my\s+|the\s+)?(?:reminder\s+)?(.+?)(?:\s+as\s+(?:done|complete|completed))?$"#
+            #"(?i)^(?:mark|complete|check off|finish)\s+(?:my\s+|the\s+)?(?:reminder\s+)?(.+?)(?:\s+reminder)?(?:\s+as\s+(?:done|complete|completed))?$"#
         ]
         if lower.contains("reminder") && (lower.hasPrefix("mark ") || lower.hasPrefix("complete ") || lower.hasPrefix("check off ")) {
             for pat in completePatterns {
                 if let regex = try? NSRegularExpression(pattern: pat),
                    let m = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
                    let r = Range(m.range(at: 1), in: stripped) {
-                    let q = String(stripped[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let q = String(stripped[r])
+                        .replacingOccurrences(of: #"(?i)\s+reminder$"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     if !q.isEmpty { return .completeReminder(query: q) }
                 }
             }
@@ -342,9 +364,10 @@ enum SiaIntentParsers {
             return .readReminders(dueTodayOnly: lower.contains("today"))
         }
 
-        // 6. Add to Apple Reminders ("add buy milk to my reminders", "remind me tomorrow at 9 AM to submit the report")
+        // 6. Add to Apple Reminders ("add buy milk to my reminders", "add a reminder to buy milk")
         if lower.hasPrefix("add ") && lower.contains("reminder") {
             let cleaned = stripped
+                .replacingOccurrences(of: #"(?i)^add\s+(?:an?\s+)?(?:apple\s+)?reminders?\s+(?:to\s+|for\s+)?"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"(?i)^add\s+"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"(?i)\s+to\s+(?:my\s+)?(?:apple\s+)?reminders?(?:\s+list)?$"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -384,7 +407,13 @@ enum SiaIntentParsers {
         }
         let range = NSRange(text.startIndex..., in: text)
         let matches = detector.matches(in: text, options: [], range: range)
-        guard let date = matches.first?.date else { return nil }
+        guard var date = matches.first?.date else { return nil }
+        // Rebase relative NSDataDetector result if caller supplied a custom referenceDate
+        let now = Date()
+        let delta = referenceDate.timeIntervalSince(now)
+        if abs(delta) > 60 {
+            date = date.addingTimeInterval(delta)
+        }
         // If user said a time like "at 3 PM" without day and it already passed today, bump to tomorrow
         if date < referenceDate.addingTimeInterval(-60),
            !text.lowercased().contains("yesterday"),
@@ -392,6 +421,67 @@ enum SiaIntentParsers {
             return Calendar.current.date(byAdding: .day, value: 1, to: date) ?? date
         }
         return date
+    }
+
+    // MARK: - NOCA-Style Computer-Use Agent Classifier
+
+    /// Detects tasks that require multi-step desktop GUI interaction, browser control,
+    /// terminal/shell execution, file editing/inspection, or cross-app automation.
+    static func looksLikeComputerUseTask(_ rawPrompt: String) -> Bool {
+        let stripped = stripConversationalLeadIn(rawPrompt)
+        let lower = stripped.lowercased()
+        guard !lower.isEmpty else { return false }
+
+        // Never route pure informational questions to the computer-use agent
+        let questionPrefixes = [
+            "what is ", "what are ", "what's ", "whats ", "who is ", "who was ",
+            "when was ", "when is ", "where is ", "why is ", "why does ", "how does ",
+            "how do ", "how many ", "tell me about ", "explain ", "define "
+        ]
+        if questionPrefixes.contains(where: { lower.hasPrefix($0) }) &&
+            !lower.contains("in my ") && !lower.contains("on my mac") && !lower.contains("in this folder") &&
+            !lower.contains("terminal") && !lower.contains("git ") && !lower.contains("tabs") {
+            return false
+        }
+
+        // 1. Direct GUI interaction verbs (clicking buttons/links, typing into apps, scrolling, shortcuts, switching tabs)
+        let guiPatterns = [
+            #"(?i)\b(?:click|tap|press|hit)\s+(?:on\s+)?(?:the\s+)?[a-z0-9\"']+"#,
+            #"(?i)\b(?:type|enter|fill\s+in|fill\s+out|write)\s+.+\s+(?:in|into|on)\s+(?:the\s+)?(?:search|box|field|form|input|bar|window|app|chrome|safari|notes|slack|mail|terminal)"#,
+            #"(?i)\bscroll\s+(?:up|down|left|right)\b"#,
+            #"(?i)\b(?:close|switch|go\s+to|list|show)\s+(?:(?:the|my|this|current|active|all|open)\s+)*(?:browser\s+)?tabs?\b"#,
+            #"(?i)\b(?:press|send|hit)\s+(?:command|cmd|control|ctrl|option|alt|shift|enter|return|escape|tab)\b"#,
+            #"(?i)\b(?:go\s+back|go\s+forward|reload|refresh)\s+(?:in\s+)?(?:chrome|safari|browser|this\s+page|the\s+page)\b"#,
+            #"(?i)\b(?:automate|use\s+agent|agent\s+mode|do\s+this\s+for\s+me)\b"#
+        ]
+        for pat in guiPatterns {
+            if lower.range(of: pat, options: .regularExpression) != nil {
+                return true
+            }
+        }
+
+        // 2. Terminal / shell / developer / file-system inspection & editing tasks
+        let terminalAndFilePatterns = [
+            #"(?i)\b(?:run|execute)\s+(?:command|shell|bash|zsh|script|git|npm|pnpm|yarn|python|swift|brew|docker|curl|ls|cat)\b"#,
+            #"(?i)\b(?:check|show|run)\s+git\s+(?:status|diff|log|branch)\b"#,
+            #"(?i)\b(?:read|inspect|open\s+and\s+read|check|edit|modify|update|append\s+to|rename|move|copy|delete|organize|list\s+files\s+in|list\s+all\s+files)\s+(?:the\s+|my\s+)?(?:file|files|folder|directory|downloads|desktop|documents|code|repo|project)\b"#,
+            #"(?i)\bsearch\s+(?:inside|in|through)\s+(?:my\s+)?(?:files|folder|project|code|documents|desktop)\b"#
+        ]
+        for pat in terminalAndFilePatterns {
+            if lower.range(of: pat, options: .regularExpression) != nil {
+                return true
+            }
+        }
+
+        // 3. Multi-step workflows (3+ clauses or cross-app "open X, then do Y, and Z")
+        let chainCount = lower.components(separatedBy: " and then ").count
+            + lower.components(separatedBy: " then ").count
+            + lower.components(separatedBy: ", then ").count - 3
+        if chainCount >= 1 && (lower.contains("click") || lower.contains("type") || lower.contains("search") || lower.contains("save") || lower.contains("copy") || lower.contains("open") || lower.contains("run")) {
+            return true
+        }
+
+        return false
     }
 
     private static func extractDurationMinutes(from lower: String) -> Int? {

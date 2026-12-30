@@ -33,20 +33,38 @@ struct OllamaChatMessage: Codable {
     let role: String // "system", "user", "assistant", "tool"
     let content: String
     let toolCalls: [OllamaToolCall]?
+    let toolName: String?
     let images: [String]?
 
     enum CodingKeys: String, CodingKey {
         case role
         case content
         case toolCalls = "tool_calls"
+        case toolName = "tool_name"
         case images
     }
 
-    init(role: String, content: String, toolCalls: [OllamaToolCall]? = nil, images: [String]? = nil) {
+    init(
+        role: String,
+        content: String,
+        toolCalls: [OllamaToolCall]? = nil,
+        toolName: String? = nil,
+        images: [String]? = nil
+    ) {
         self.role = role
         self.content = content
         self.toolCalls = toolCalls
+        self.toolName = toolName
         self.images = images
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.role = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.toolCalls = try container.decodeIfPresent([OllamaToolCall].self, forKey: .toolCalls)
+        self.toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        self.images = try container.decodeIfPresent([String].self, forKey: .images)
     }
 }
 
@@ -58,11 +76,13 @@ struct OllamaToolCall: Codable {
     let function: FunctionCall
 }
 
-/// Flexible JSON value decoder/encoder for tool arguments from local LLMs.
-enum JSONValue: Codable {
+/// Flexible recursive JSON value decoder/encoder for tool arguments from local LLMs.
+enum JSONValue: Codable, Equatable {
     case string(String)
     case number(Double)
     case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
     case null
 
     var stringValue: String? {
@@ -70,18 +90,67 @@ enum JSONValue: Codable {
         case .string(let s): return s
         case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(n)) : String(n)
         case .bool(let b): return b ? "true" : "false"
-        case .null: return nil
+        case .array(let arr):
+            return arr.compactMap(\.stringValue).joined(separator: ", ")
+        case .object, .null:
+            return nil
         }
+    }
+
+    var intValue: Int? {
+        switch self {
+        case .number(let n): return Int(n.rounded())
+        case .string(let s): return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    var doubleValue: Double? {
+        switch self {
+        case .number(let n): return n
+        case .string(let s): return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    var boolValue: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .number(let n): return n != 0
+        case .string(let s):
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
+    var arrayValue: [JSONValue]? {
+        if case .array(let arr) = self { return arr }
+        return nil
+    }
+
+    var objectValue: [String: JSONValue]? {
+        if case .object(let obj) = self { return obj }
+        return nil
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let s = try? container.decode(String.self) {
-            self = .string(s)
+        if container.decodeNil() {
+            self = .null
         } else if let b = try? container.decode(Bool.self) {
             self = .bool(b)
         } else if let n = try? container.decode(Double.self) {
             self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([JSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: JSONValue].self) {
+            self = .object(obj)
         } else {
             self = .null
         }
@@ -93,6 +162,8 @@ enum JSONValue: Codable {
         case .string(let s): try container.encode(s)
         case .number(let n): try container.encode(n)
         case .bool(let b): try container.encode(b)
+        case .array(let arr): try container.encode(arr)
+        case .object(let obj): try container.encode(obj)
         case .null: try container.encodeNil()
         }
     }
@@ -173,7 +244,7 @@ final class OllamaClient {
             return preferred
         }
         let priorityPrefixes = [
-            "qwen3", "qwen2.5", "llama3.2", "llama3.1", "llama3.3",
+            "qwen3", "qwen2.5", "nemotron", "llama3.3", "llama3.2", "llama3.1",
             "mistral", "gemma3", "gemma2", "phi4", "deepseek"
         ]
         for prefix in priorityPrefixes {
@@ -208,7 +279,8 @@ final class OllamaClient {
         model: String,
         messages: [OllamaChatMessage],
         tools: [[String: Any]]?,
-        temperature: Double = 0.25
+        temperature: Double = 0.25,
+        numCtx: Int = 8192
     ) async throws -> OllamaChatMessage {
         guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
             throw OllamaError.unreachable(baseURL)
@@ -220,7 +292,7 @@ final class OllamaClient {
             "keep_alive": "15m",
             "options": [
                 "temperature": temperature,
-                "num_ctx": 4096
+                "num_ctx": max(4096, numCtx)
             ]
         ]
 
@@ -271,6 +343,7 @@ final class OllamaClient {
         model: String,
         messages: [OllamaChatMessage],
         temperature: Double = 0.25,
+        numCtx: Int = 8192,
         onToken: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         guard let url = URL(string: "\(baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/chat") else {
@@ -283,7 +356,7 @@ final class OllamaClient {
             "keep_alive": "15m",
             "options": [
                 "temperature": temperature,
-                "num_ctx": 4096
+                "num_ctx": max(4096, numCtx)
             ]
         ]
 

@@ -47,6 +47,8 @@ final class AudioDuckingManager {
     /// Gently raises output volume from listening whisper so Sia's spoken reply is crisp and clear,
     /// while keeping background video quieter until Sia finishes speaking.
     func prepareForSiaSpeech() {
+        rampTask?.cancel()
+        rampTask = nil
         guard isDucked, !userExplicitlyChangedVolume else { return }
         guard let original = savedSystemVolume else { return }
 

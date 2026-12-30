@@ -8,6 +8,7 @@ struct BrainResponse {
     let snapshot: MacSystemSnapshot?
     let webResults: [WebSearchResult]
     let webSearchURL: String?
+    let agentSteps: [AgentStepRecord]
     let usedOfflineFallback: Bool
     let alreadyStreamedSpeech: Bool
     let isCompactConfirmation: Bool
@@ -24,6 +25,7 @@ struct BrainResponse {
         snapshot: MacSystemSnapshot? = nil,
         webResults: [WebSearchResult] = [],
         webSearchURL: String? = nil,
+        agentSteps: [AgentStepRecord] = [],
         usedOfflineFallback: Bool = false,
         alreadyStreamedSpeech: Bool = false,
         isCompactConfirmation: Bool = false,
@@ -39,6 +41,7 @@ struct BrainResponse {
         self.snapshot = snapshot
         self.webResults = webResults
         self.webSearchURL = webSearchURL
+        self.agentSteps = agentSteps
         self.usedOfflineFallback = usedOfflineFallback
         self.alreadyStreamedSpeech = alreadyStreamedSpeech
         self.isCompactConfirmation = isCompactConfirmation
@@ -279,12 +282,22 @@ final class SiaBrain: ObservableObject {
         history.removeAll()
     }
 
-    // MARK: - Main Query Pipeline (Action-First + Live Web Search + Vision + Selected Text + Streaming AI!)
+    func syncSelectedModel() {
+        guard ollamaOnline, !installedModels.isEmpty else { return }
+        if let best = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) {
+            activeModelName = best
+            statusSummary = "Ollama · \(best)"
+        }
+    }
+
+    // MARK: - Main Query Pipeline (Action-First + Apple Ecosystem + NOCA Agent + Live Web + Vision + Streaming AI!)
 
     func executeConfirmedAction(_ confirmation: PendingConfirmation) async -> BrainResponse {
         switch confirmation.actionID {
         case "empty_trash":
-            let res = inspector.controlWindowOrSystem(action: "empty_trash")
+            let res = await Task.detached(priority: .userInitiated) {
+                MacSystemInspector.shared.controlWindowOrSystem(action: "empty_trash")
+            }.value
             return BrainResponse(
                 reply: res,
                 toolsUsed: ["system_control"],
@@ -303,7 +316,9 @@ final class SiaBrain: ObservableObject {
         targetApp: NSRunningApplication? = nil,
         onStatusUpdate: @escaping (String) -> Void,
         onPartialReply: ((String, [String], MacSystemSnapshot?, [WebSearchResult], String?) -> Void)? = nil,
-        onCompleteSentence: ((String) -> Void)? = nil
+        onCompleteSentence: ((String) -> Void)? = nil,
+        onAgentUpdate: ((AgentRunState) -> Void)? = nil,
+        onRequestConfirmation: ((PendingConfirmation) async -> Bool)? = nil
     ) async -> BrainResponse {
         onStatusUpdate("Thinking")
 
@@ -312,19 +327,70 @@ final class SiaBrain: ObservableObject {
             history.removeAll()
         }
 
-        // STEP 1: Compound / Chained Action Check (e.g., "open Spotify and turn volume to 60")
-        if let chained = await tryCompoundMacActions(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+        // STEP 1: Native Apple Ecosystem (Calendar, Apple Reminders, Apple Notes)
+        // Checked BEFORE generic "show/open app" routing so "Show my Apple Reminders" reads EventKit!
+        if let ecoResp = await handleAppleEcosystemIfMatched(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+            return ecoResp
+        }
+
+        // STEP 1.5: Compound / Chained Action Check (e.g., "open Spotify and turn volume to 60")
+        if let chained = await tryCompoundMacActions(prompt: userPrompt, targetApp: targetApp, onStatusUpdate: onStatusUpdate) {
             return chained
         }
 
         // STEP 2: Single Deterministic Mac Action Router (Instant, 100% reliable, anti-hijack guarded!)
-        if let directAction = await tryDeterministicMacAction(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
+        if let directAction = await tryDeterministicMacAction(prompt: userPrompt, targetApp: targetApp, onStatusUpdate: onStatusUpdate) {
             return directAction
         }
 
-        // STEP 2.5: Native Apple Ecosystem (Calendar, Apple Reminders, Apple Notes)
-        if let ecoResp = await handleAppleEcosystemIfMatched(prompt: userPrompt, onStatusUpdate: onStatusUpdate) {
-            return ecoResp
+        // STEP 2.6: Native NOCA-Style Computer-Use Agent (GUI clicking/typing, browser tabs, terminal & files, multi-step)
+        if settings.computerUseAgentEnabled && SiaIntentParsers.looksLikeComputerUseTask(userPrompt) {
+            if !ollamaOnline || activeModelName.isEmpty {
+                await refreshOllamaStatus()
+            }
+            let agentModel = OllamaClient.pickBestModel(from: installedModels, preferred: settings.selectedModel) ?? activeModelName
+            if !agentModel.isEmpty {
+                activeModelName = agentModel
+                let agentResult = await NocaAgentHarness.shared.run(
+                    goal: userPrompt,
+                    model: agentModel,
+                    targetApp: targetApp,
+                    onStatusUpdate: onStatusUpdate,
+                    onAgentUpdate: onAgentUpdate,
+                    onRequestConfirmation: onRequestConfirmation
+                )
+                appendToHistory(user: userPrompt, assistant: agentResult.reply)
+                return BrainResponse(
+                    reply: agentResult.reply,
+                    toolsUsed: agentResult.toolsUsed,
+                    actionBadges: agentResult.actionBadges,
+                    agentSteps: agentResult.steps
+                )
+            } else {
+                // Even if Ollama is offline, still allow NOCA's zero-LLM direct controller fast paths (close tab, list tabs, scroll)
+                let agentResult = await NocaAgentHarness.shared.run(
+                    goal: userPrompt,
+                    model: "",
+                    targetApp: targetApp,
+                    onStatusUpdate: onStatusUpdate,
+                    onAgentUpdate: onAgentUpdate,
+                    onRequestConfirmation: onRequestConfirmation
+                )
+                if agentResult.succeeded {
+                    return BrainResponse(
+                        reply: agentResult.reply,
+                        toolsUsed: agentResult.toolsUsed,
+                        actionBadges: agentResult.actionBadges,
+                        agentSteps: agentResult.steps,
+                        usedOfflineFallback: true
+                    )
+                }
+                return BrainResponse(
+                    reply: "Start Ollama with a local model (like qwen2.5:7b) so I can run multi-step Computer-Use Agent tasks on your Mac.",
+                    actionBadges: ["Agent Needs Ollama"],
+                    usedOfflineFallback: true
+                )
+            }
         }
 
         // STEP 2.75: Screen-Aware Vision ("Look at my screen", "What error is on my screen?", "Summarize this page")
@@ -542,7 +608,7 @@ final class SiaBrain: ObservableObject {
                             capturedWebBundle: &capturedWebBundle
                         )
                         if name == "web_search" { extraBadges.append("Web Search") }
-                        workingMessages.append(OllamaChatMessage(role: "tool", content: result))
+                        workingMessages.append(OllamaChatMessage(role: "tool", content: result, toolName: name))
                     }
                     onStatusUpdate("Finishing up")
                 } else {
@@ -793,6 +859,7 @@ final class SiaBrain: ObservableObject {
 
     private func tryCompoundMacActions(
         prompt: String,
+        targetApp: NSRunningApplication? = nil,
         onStatusUpdate: @escaping (String) -> Void
     ) async -> BrainResponse? {
         let lower = prompt.lowercased()
@@ -801,27 +868,31 @@ final class SiaBrain: ObservableObject {
             return nil
         }
 
-        let separators = [" and then ", " then ", " and "]
-        for sep in separators {
-            guard lower.contains(sep) else { continue }
-            let parts = prompt.components(separatedBy: sep)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            guard parts.count == 2 else { continue }
+        let separatorPatterns = [#"(?i)\s+and\s+then\s+"#, #"(?i)\s+then\s+"#, #"(?i)\s+and\s+"#]
+        for pat in separatorPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pat) else { continue }
+            let matches = regex.matches(in: prompt, range: NSRange(prompt.startIndex..., in: prompt))
+            // Only split clean 2-clause deterministic commands (3+ clauses route to the NOCA Computer-Use Agent!)
+            guard matches.count == 1, let r = Range(matches[0].range, in: prompt) else { continue }
+            let part1 = String(prompt[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let part2 = String(prompt[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !part1.isEmpty && !part2.isEmpty else { continue }
 
-            // Only treat as compound command if BOTH halves look like clear Mac commands
-            let p1 = stripConversationalLeadIn(parts[0]).lowercased()
-            let p2 = stripConversationalLeadIn(parts[1]).lowercased()
+            // Only treat as compound command if BOTH halves look like clear single-step Mac actions
+            let p1 = stripConversationalLeadIn(part1).lowercased()
+            let p2 = stripConversationalLeadIn(part2).lowercased()
             guard looksLikeActionClause(p1) && looksLikeActionClause(p2) else { continue }
 
-            if let r1 = await tryDeterministicMacAction(prompt: parts[0], onStatusUpdate: onStatusUpdate),
-               let r2 = await tryDeterministicMacAction(prompt: parts[1], onStatusUpdate: onStatusUpdate) {
-                let combinedReply = "\(r1.reply) \(r2.reply)"
-                return BrainResponse(
-                    reply: combinedReply,
-                    toolsUsed: r1.toolsUsed + r2.toolsUsed,
-                    actionBadges: r1.actionBadges + r2.actionBadges
-                )
+            if let r1 = await tryDeterministicMacAction(prompt: part1, targetApp: targetApp, onStatusUpdate: onStatusUpdate) {
+                if let r2 = await tryDeterministicMacAction(prompt: part2, targetApp: targetApp, onStatusUpdate: onStatusUpdate) {
+                    return BrainResponse(
+                        reply: "\(r1.reply) \(r2.reply)",
+                        toolsUsed: r1.toolsUsed + r2.toolsUsed,
+                        actionBadges: r1.actionBadges + r2.actionBadges
+                    )
+                }
+                // Never fall through and re-execute r1 a second time!
+                return r1
             }
         }
         return nil
@@ -841,6 +912,7 @@ final class SiaBrain: ObservableObject {
 
     func tryDeterministicMacAction(
         prompt: String,
+        targetApp: NSRunningApplication? = nil,
         onStatusUpdate: @escaping (String) -> Void
     ) async -> BrainResponse? {
         let stripped = stripConversationalLeadIn(prompt)
@@ -901,7 +973,7 @@ final class SiaBrain: ObservableObject {
         // 7. Window & Power Controls
         if !isQuestion {
             if lower.contains("minimize window") || lower == "minimize" || lower.contains("minimize this") {
-                let res = inspector.controlWindowOrSystem(action: "minimize_window")
+                let res = inspector.controlWindowOrSystem(action: "minimize_window", targetApp: targetApp)
                 return BrainResponse(reply: res, toolsUsed: ["window_control"], actionBadges: ["Minimized"])
             }
             if lower.contains("show desktop") || lower.contains("hide all windows") || lower.contains("clear my screen") {
@@ -955,25 +1027,24 @@ final class SiaBrain: ObservableObject {
             return BrainResponse(reply: res, toolsUsed: ["search_files"], actionBadges: ["Spotlight Search"])
         }
 
-        // 10. Create a folder ("create a folder called Projects in Documents") — never hijack "how to create a folder"
-        if !isQuestion && (lower.hasPrefix("create ") || lower.hasPrefix("make ") || lower.hasPrefix("new ")) && lower.contains("folder") {
-            let location = detectLocation(in: lower)
-            let folderName = extractEntityName(from: stripped, kind: .folder) ?? defaultTimestampName(prefix: "New Folder")
-            onStatusUpdate("Creating \(folderName)")
-            let res = inspector.createFolder(nameOrPath: folderName, inLocation: location, revealInFinder: true)
-            return BrainResponse(reply: res, toolsUsed: ["create_folder"], actionBadges: ["Folder · \(folderName)"])
-        }
-
-        // 11. Create a file or document ("create a file called todo.txt on Desktop saying ...")
+        // 10. Create a file or document BEFORE folder check so "create a file in my Projects folder called notes.txt" works!
         if !isQuestion && (lower.hasPrefix("create ") || lower.hasPrefix("make ") || lower.hasPrefix("write ")) &&
-            (lower.contains("file") || lower.contains("text document")) &&
-            !lower.contains("folder") {
+            (lower.contains("file") || lower.contains("text document")) {
             let location = detectLocation(in: lower)
             let fileName = extractEntityName(from: stripped, kind: .file) ?? "Sia Note.txt"
             let content = extractFileContent(from: stripped)
             onStatusUpdate("Creating \(fileName)")
             let res = inspector.createFile(nameOrPath: fileName, content: content, inLocation: location, openAfter: true)
             return BrainResponse(reply: res, toolsUsed: ["create_file"], actionBadges: ["File · \(fileName)"])
+        }
+
+        // 11. Create a folder ("create a folder called Projects in Documents") — never hijack "how to create a folder"
+        if !isQuestion && (lower.hasPrefix("create ") || lower.hasPrefix("make ") || lower.hasPrefix("new ")) && lower.contains("folder") {
+            let location = detectLocation(in: lower)
+            let folderName = extractEntityName(from: stripped, kind: .folder) ?? defaultTimestampName(prefix: "New Folder")
+            onStatusUpdate("Creating \(folderName)")
+            let res = inspector.createFolder(nameOrPath: folderName, inLocation: location, revealInFinder: true)
+            return BrainResponse(reply: res, toolsUsed: ["create_folder"], actionBadges: ["Folder · \(folderName)"])
         }
 
         // 12. YouTube & Browser playback — ONLY for explicit playback/open intents (never "who owns YouTube?")
@@ -1074,8 +1145,10 @@ final class SiaBrain: ObservableObject {
         }
 
         // 15. Close / quit app — crisp caption + 1-second auto-dismiss!
+        // Never hijack "close the tab" / "close this tab" (handled by Browser Controller).
         if !isQuestion, let targetApp = extractAppTarget(from: stripped, verbs: ["close", "quit", "exit", "kill"]),
-           targetApp.split(separator: " ").count <= 4 {
+           targetApp.split(separator: " ").count <= 4,
+           !["tab", "the tab", "this tab", "current tab", "the current tab", "window", "the window", "this window"].contains(targetApp.lowercased()) {
             onStatusUpdate("Closing \(targetApp)")
             let res = inspector.quitApplication(named: targetApp)
             let ok = res.hasPrefix("Closed ")
@@ -1121,11 +1194,23 @@ final class SiaBrain: ObservableObject {
             }
         }
 
-        // 17. System settings (Volume, Mute, Dark Mode) — strictly guarded against math/general questions!
+        // 17. System settings (Volume, Mute, Dark/Light Mode) — strictly guarded against math/general questions!
         if !isQuestion {
             if lower.contains("dark mode") || lower.contains("light mode") {
-                let res = inspector.controlSetting(action: "toggle_dark_mode", value: nil)
-                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Appearance Toggled"])
+                let action: String
+                let badge: String
+                if lower.contains("toggle") || lower.contains("switch") {
+                    action = "toggle_dark_mode"
+                    badge = "Appearance Toggled"
+                } else if (lower.contains("dark mode") && (lower.contains("off") || lower.contains("disable"))) || lower.contains("light mode") {
+                    action = "enable_light_mode"
+                    badge = "Light Mode"
+                } else {
+                    action = "enable_dark_mode"
+                    badge = "Dark Mode"
+                }
+                let res = inspector.controlSetting(action: action, value: nil)
+                return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [badge])
             }
             if (lower == "mute" || lower.hasPrefix("mute ") || lower.contains("mute audio") || lower.contains("mute sound") || lower.contains("mute volume") || lower.contains("mute my mac")) && !lower.contains("unmute") {
                 let res = inspector.controlSetting(action: "mute", value: nil)
@@ -1136,15 +1221,20 @@ final class SiaBrain: ObservableObject {
                 return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Unmuted"])
             }
             if lower.contains("volume") && !lower.contains("volume of ") {
-                if let pct = extractNumber(from: lower) {
+                let isRelativeUp = lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") || lower.contains("raise")
+                let isRelativeDown = lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("quieter")
+                let num = extractNumber(from: lower)
+                if isRelativeDown {
+                    let delta = lower.contains("by ") ? num : nil
+                    let res = inspector.controlSetting(action: "volume_down", value: delta.map { "\($0)" })
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume -\(delta!)%" : "Volume Down"])
+                } else if isRelativeUp {
+                    let delta = lower.contains("by ") ? num : nil
+                    let res = inspector.controlSetting(action: "volume_up", value: delta.map { "\($0)" })
+                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: [delta != nil ? "Volume +\(delta!)%" : "Volume Up"])
+                } else if let pct = num {
                     let res = inspector.controlSetting(action: "set_volume", value: "\(pct)")
                     return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume · \(pct)%"])
-                } else if lower.contains("up") || lower.contains("increase") || lower.contains("louder") || lower.contains("higher") {
-                    let res = inspector.controlSetting(action: "volume_up", value: nil)
-                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Up"])
-                } else if lower.contains("down") || lower.contains("decrease") || lower.contains("lower") || lower.contains("quieter") {
-                    let res = inspector.controlSetting(action: "volume_down", value: nil)
-                    return BrainResponse(reply: res, toolsUsed: ["control_mac_setting"], actionBadges: ["Volume Down"])
                 }
             }
         }
@@ -1497,10 +1587,13 @@ final class SiaBrain: ObservableObject {
             onPartialReply: onPartialReply,
             onCompleteSentence: autoReplace ? nil : onCompleteSentence
         ) {
+            var didReplace = false
             if autoReplace {
-                let replaced = await SelectedTextService.shared.replaceSelection(with: streamed, in: targetApp ?? selectedCtx?.sourceApp)
-                if replaced {
+                didReplace = await SelectedTextService.shared.replaceSelection(with: streamed, in: targetApp ?? selectedCtx?.sourceApp)
+                if didReplace {
                     badges.append("Replaced In Place")
+                } else {
+                    badges.append("Copy Ready")
                 }
             }
             if lower.contains("copy it") {
@@ -1508,14 +1601,22 @@ final class SiaBrain: ObservableObject {
                 badges.append("Copied")
             }
             appendToHistory(user: userPrompt, assistant: streamed)
+            let finalReply: String
+            if autoReplace {
+                finalReply = didReplace
+                    ? "Replaced your selected text."
+                    : "I couldn't paste directly into that app (check Accessibility permission), so here is the updated text:\n\(streamed)"
+            } else {
+                finalReply = streamed
+            }
             return BrainResponse(
-                reply: autoReplace ? "Replaced your selected text." : streamed,
+                reply: finalReply,
                 toolsUsed: ["selected_text"],
                 actionBadges: badges,
                 alreadyStreamedSpeech: !autoReplace && onCompleteSentence != nil,
-                canInsertIntoActiveApp: fromSelection && isTransformRequest && !autoReplace,
+                canInsertIntoActiveApp: fromSelection && isTransformRequest && !didReplace,
                 replacementText: streamed,
-                suppressFollowUp: autoReplace
+                suppressFollowUp: didReplace
             )
         }
 

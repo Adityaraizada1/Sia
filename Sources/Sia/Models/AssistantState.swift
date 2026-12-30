@@ -7,6 +7,7 @@ enum AssistantPhase: Equatable {
     case idle
     case listening
     case thinking(status: String)
+    case acting(status: String, step: Int, maxSteps: Int)
     case speaking
     case error(String)
 
@@ -15,6 +16,8 @@ enum AssistantPhase: Equatable {
         case .idle: return "Ready"
         case .listening: return "Listening"
         case .thinking(let status): return status
+        case .acting(let status, let step, let maxSteps):
+            return step > 0 ? "Step \(step)/\(maxSteps) · \(status)" : status
         case .speaking: return "Sia"
         case .error: return "Attention"
         }
@@ -30,6 +33,7 @@ enum AssistantPhase: Equatable {
         case .idle: return 0.0
         case .listening: return 1.0
         case .thinking: return 2.0
+        case .acting: return 2.0
         case .speaking: return 3.0
         case .error: return 4.0
         }
@@ -215,6 +219,7 @@ struct ConversationEntry: Identifiable, Codable, Equatable {
     let snapshot: MacSystemSnapshot?
     let webResults: [WebSearchResult]
     let webSearchURL: String?
+    let agentSteps: [AgentStepRecord]
     let usedOfflineFallback: Bool
     let isStreaming: Bool
     let isCompactConfirmation: Bool
@@ -232,6 +237,7 @@ struct ConversationEntry: Identifiable, Codable, Equatable {
         snapshot: MacSystemSnapshot? = nil,
         webResults: [WebSearchResult] = [],
         webSearchURL: String? = nil,
+        agentSteps: [AgentStepRecord] = [],
         usedOfflineFallback: Bool = false,
         isStreaming: Bool = false,
         isCompactConfirmation: Bool = false,
@@ -248,12 +254,33 @@ struct ConversationEntry: Identifiable, Codable, Equatable {
         self.snapshot = snapshot
         self.webResults = webResults
         self.webSearchURL = webSearchURL
+        self.agentSteps = agentSteps
         self.usedOfflineFallback = usedOfflineFallback
         self.isStreaming = isStreaming
         self.isCompactConfirmation = isCompactConfirmation
         self.quickDismissDelay = quickDismissDelay
         self.canInsertIntoActiveApp = canInsertIntoActiveApp
         self.replacementText = replacementText
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.userPrompt = try c.decodeIfPresent(String.self, forKey: .userPrompt) ?? ""
+        self.assistantReply = try c.decodeIfPresent(String.self, forKey: .assistantReply) ?? ""
+        self.toolsUsed = try c.decodeIfPresent([String].self, forKey: .toolsUsed) ?? []
+        self.actionBadges = try c.decodeIfPresent([String].self, forKey: .actionBadges) ?? []
+        self.snapshot = try c.decodeIfPresent(MacSystemSnapshot.self, forKey: .snapshot)
+        self.webResults = try c.decodeIfPresent([WebSearchResult].self, forKey: .webResults) ?? []
+        self.webSearchURL = try c.decodeIfPresent(String.self, forKey: .webSearchURL)
+        self.agentSteps = try c.decodeIfPresent([AgentStepRecord].self, forKey: .agentSteps) ?? []
+        self.usedOfflineFallback = try c.decodeIfPresent(Bool.self, forKey: .usedOfflineFallback) ?? false
+        self.isStreaming = try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        self.isCompactConfirmation = try c.decodeIfPresent(Bool.self, forKey: .isCompactConfirmation) ?? false
+        self.quickDismissDelay = try c.decodeIfPresent(Double.self, forKey: .quickDismissDelay)
+        self.canInsertIntoActiveApp = try c.decodeIfPresent(Bool.self, forKey: .canInsertIntoActiveApp) ?? false
+        self.replacementText = try c.decodeIfPresent(String.self, forKey: .replacementText)
     }
 }
 
@@ -343,6 +370,19 @@ final class SiaSettings: ObservableObject {
     @Published var preferBuiltInMicWithBluetooth: Bool {
         didSet { UserDefaults.standard.set(preferBuiltInMicWithBluetooth, forKey: "sia.preferBuiltInMicWithBluetooth") }
     }
+    /// Native NOCA-style autonomous multi-step Computer/Browser/Terminal agent.
+    @Published var computerUseAgentEnabled: Bool {
+        didSet { UserDefaults.standard.set(computerUseAgentEnabled, forKey: "sia.computerUseAgentEnabled") }
+    }
+    @Published var agentMaxSteps: Int {
+        didSet { UserDefaults.standard.set(agentMaxSteps, forKey: "sia.agentMaxSteps") }
+    }
+    @Published var agentContextLength: Int {
+        didSet { UserDefaults.standard.set(agentContextLength, forKey: "sia.agentContextLength") }
+    }
+    @Published var agentConfirmDestructiveActions: Bool {
+        didSet { UserDefaults.standard.set(agentConfirmDestructiveActions, forKey: "sia.agentConfirmDestructiveActions") }
+    }
 
     private init() {
         let d = UserDefaults.standard
@@ -377,6 +417,12 @@ final class SiaSettings: ObservableObject {
         self.syncNotesToAppleNotes = d.bool(forKey: "sia.syncNotesToAppleNotes")
         self.markdownNotesFolderPath = d.string(forKey: "sia.markdownNotesFolderPath") ?? ""
         self.preferBuiltInMicWithBluetooth = d.object(forKey: "sia.preferBuiltInMicWithBluetooth") as? Bool ?? true
+        self.computerUseAgentEnabled = d.object(forKey: "sia.computerUseAgentEnabled") as? Bool ?? true
+        let storedMaxSteps = d.object(forKey: "sia.agentMaxSteps") as? Int
+        self.agentMaxSteps = storedMaxSteps ?? 10
+        let storedCtx = d.object(forKey: "sia.agentContextLength") as? Int
+        self.agentContextLength = storedCtx ?? 16384
+        self.agentConfirmDestructiveActions = d.object(forKey: "sia.agentConfirmDestructiveActions") as? Bool ?? true
     }
 
     /// Extracted core AI name from wakePhrase (e.g. "hey sia" -> "sia").

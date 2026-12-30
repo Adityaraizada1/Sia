@@ -257,8 +257,8 @@ final class MacSystemInspector {
         }
 
         if let focused = focusedRunning {
-            // Also run `open -a` to reopen a window if all windows of the app were closed (e.g., Chrome/Safari)
-            _ = runProcess("/usr/bin/open", arguments: ["-a", focused])
+            // Also run `open -a` off main thread to reopen a window if all windows of the app were closed (e.g., Chrome/Safari)
+            _ = await runProcessAsync("/usr/bin/open", arguments: ["-a", focused])
             return "Opened \(focused)."
         }
 
@@ -285,14 +285,14 @@ final class MacSystemInspector {
                 return "Opened \(match.name)."
             }
             // Direct fallback with bundle path
-            let res = runProcess("/usr/bin/open", arguments: [match.url.path])
+            let res = await runProcessAsync("/usr/bin/open", arguments: [match.url.path])
             if res.exitCode == 0 {
                 return "Opened \(match.name)."
             }
         }
 
         // 3. Final LaunchServices fallback by name
-        let fallback = runProcess("/usr/bin/open", arguments: ["-a", resolvedName])
+        let fallback = await runProcessAsync("/usr/bin/open", arguments: ["-a", resolvedName])
         if fallback.exitCode == 0 {
             return "Opened \(resolvedName)."
         }
@@ -314,11 +314,22 @@ final class MacSystemInspector {
             return "I'll keep \(resolved) running."
         }
 
-        if let target = NSWorkspace.shared.runningApplications.first(where: {
-            $0.activationPolicy == .regular &&
-            (($0.localizedName ?? "").localizedCaseInsensitiveCompare(resolved) == .orderedSame ||
-             ($0.localizedName ?? "").localizedCaseInsensitiveContains(resolved))
-        }) {
+        let regularApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+
+        // 1. Exact case-insensitive match first (e.g. "Notes" -> "Notes", never "Keynote")
+        let exact = regularApps.first {
+            ($0.localizedName ?? "").localizedCaseInsensitiveCompare(resolved) == .orderedSame
+        }
+
+        // 2. Whole-word boundary match (e.g. "Chrome" -> "Google Chrome", never "note" -> "Keynote")
+        let escaped = NSRegularExpression.escapedPattern(for: resolved)
+        let wordRegex = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive])
+        let wordMatch = exact ?? regularApps.first { app in
+            guard let name = app.localizedName, let wordRegex else { return false }
+            return wordRegex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
+        }
+
+        if let target = wordMatch {
             let name = target.localizedName ?? resolved
             let ok = target.terminate()
             return ok ? "Closed \(name)." : "I couldn't close \(name) cleanly."
@@ -700,20 +711,22 @@ final class MacSystemInspector {
             return "Set your volume to \(level) percent."
         case "volume_up":
             Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
+            let delta = max(1, min(100, Int(value ?? "15") ?? 15))
             if let cur = CoreAudioVolume.getOutputVolume() {
-                CoreAudioVolume.setOutputVolume(min(1.0, cur + 0.15))
+                CoreAudioVolume.setOutputVolume(min(1.0, cur + Float(delta) / 100.0))
             } else {
-                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) + 15)"])
+                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) + \(delta))"])
             }
-            return "Turned the volume up."
+            return value == nil ? "Turned the volume up." : "Turned the volume up by \(delta) percent."
         case "volume_down":
             Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
+            let delta = max(1, min(100, Int(value ?? "15") ?? 15))
             if let cur = CoreAudioVolume.getOutputVolume() {
-                CoreAudioVolume.setOutputVolume(max(0.0, cur - 0.15))
+                CoreAudioVolume.setOutputVolume(max(0.0, cur - Float(delta) / 100.0))
             } else {
-                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) - 15)"])
+                _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume output volume ((output volume of (get volume settings)) - \(delta))"])
             }
-            return "Turned the volume down."
+            return value == nil ? "Turned the volume down." : "Turned the volume down by \(delta) percent."
         case "mute":
             Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
             _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume with output muted"])
@@ -722,9 +735,15 @@ final class MacSystemInspector {
             Task { @MainActor in AudioDuckingManager.shared.markUserExplicitlyChangedVolume() }
             _ = runProcess("/usr/bin/osascript", arguments: ["-e", "set volume without output muted"])
             return "Unmuted your audio."
+        case "enable_dark_mode":
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to true"])
+            return res.exitCode == 0 ? "Switched to dark mode." : "I need Automation permission for System Events to change appearance."
+        case "enable_light_mode":
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to false"])
+            return res.exitCode == 0 ? "Switched to light mode." : "I need Automation permission for System Events to change appearance."
         case "toggle_dark_mode":
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"])
-            return "Switched appearance mode."
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"])
+            return res.exitCode == 0 ? "Switched appearance mode." : "I need Automation permission for System Events to switch appearance."
         case "open_url":
             guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
                 return "No URL provided."
@@ -905,36 +924,44 @@ final class MacSystemInspector {
             end repeat
         end tell
         """
-        _ = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+        let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+        if res.exitCode != 0 {
+            return "I need Accessibility and System Events permission to adjust display brightness."
+        }
         return direction == "up" ? "Turned the screen brightness up." : "Turned the screen brightness down."
     }
 
-    func controlWindowOrSystem(action: String) -> String {
+    func controlWindowOrSystem(action: String, targetApp: NSRunningApplication? = nil) -> String {
         switch action {
         case "minimize_window":
+            if let targetApp, !targetApp.isTerminated {
+                DispatchQueue.main.async {
+                    targetApp.activate(options: [])
+                }
+            }
             let script = """
             tell application "System Events"
                 keystroke "m" using command down
             end tell
             """
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-            return "Minimized the active window."
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+            return res.exitCode == 0 ? "Minimized the active window." : "I need Accessibility permission to minimize windows."
         case "show_desktop":
             let script = """
             tell application "Finder" to activate
             tell application "System Events" to keystroke "h" using {command down, option down}
             """
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-            return "Hid background windows to show your desktop."
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+            return res.exitCode == 0 ? "Hid background windows to show your desktop." : "I need Accessibility permission to hide background windows."
         case "lock_screen":
             let script = """
             tell application "System Events" to keystroke "q" using {control down, command down}
             """
-            _ = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-            return "Locking your Mac."
+            let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+            return res.exitCode == 0 ? "Locking your Mac." : "I need Accessibility permission to lock your screen."
         case "sleep_display":
-            _ = runProcess("/usr/bin/pmset", arguments: ["displaysleepnow"])
-            return "Putting your display to sleep."
+            let res = runProcess("/usr/bin/pmset", arguments: ["displaysleepnow"])
+            return res.exitCode == 0 ? "Putting your display to sleep." : "I couldn't put the display to sleep."
         case "empty_trash":
             let script = """
             tell application "Finder"
@@ -947,6 +974,9 @@ final class MacSystemInspector {
             end tell
             """
             let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+            if res.exitCode != 0 {
+                return "I need Finder Automation permission to empty your Trash."
+            }
             return res.stdout.contains("emptied") ? "Emptied your Trash." : "Your Trash is already empty."
         default:
             return "Done."
@@ -1271,6 +1301,12 @@ final class MacSystemInspector {
         if days > 0 { return "\(days)d \(hours)h" }
         if hours > 0 { return "\(hours)h \(mins)m" }
         return "\(mins)m"
+    }
+
+    func runProcessAsync(_ launchPath: String, arguments: [String]) async -> (stdout: String, exitCode: Int32) {
+        await Task.detached(priority: .userInitiated) {
+            self.runProcess(launchPath, arguments: arguments)
+        }.value
     }
 
     private func runProcess(_ launchPath: String, arguments: [String]) -> (stdout: String, exitCode: Int32) {

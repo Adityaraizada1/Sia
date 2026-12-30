@@ -8,6 +8,8 @@ final class FloatingHUDPanel: NSPanel {
     private var visibilityGeneration: Int = 0
     private var lastWidth: CGFloat = 540
     private var lastHeight: CGFloat = 152
+    private weak var anchoredScreen: NSScreen?
+    private var userDraggedFrame: Bool = false
 
     init(rootView: AnyView) {
         super.init(
@@ -38,9 +40,24 @@ final class FloatingHUDPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    private func topCenterRect(width: CGFloat, height: CGFloat) -> NSRect? {
-        let mouseLocation = NSEvent.mouseLocation
-        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first
+    override func mouseDragged(with event: NSEvent) {
+        super.mouseDragged(with: event)
+        userDraggedFrame = true
+    }
+
+    /// Enables temporary click-through so NOCA-style GUI automation clicks never hit Sia's own HUD.
+    func setClickThrough(_ enabled: Bool) {
+        ignoresMouseEvents = enabled
+    }
+
+    private func topCenterRect(width: CGFloat, height: CGFloat, screen overrideScreen: NSScreen? = nil) -> NSRect? {
+        let activeScreen: NSScreen?
+        if let overrideScreen, NSScreen.screens.contains(overrideScreen) {
+            activeScreen = overrideScreen
+        } else {
+            let mouseLocation = NSEvent.mouseLocation
+            activeScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first
+        }
         guard let screen = activeScreen else { return nil }
 
         let visibleFrame = screen.visibleFrame
@@ -55,14 +72,19 @@ final class FloatingHUDPanel: NSPanel {
         visibilityGeneration &+= 1
         lastWidth = width
         lastHeight = height
+        userDraggedFrame = false
 
-        guard let finalFrame = topCenterRect(width: width, height: height) else { return }
+        let mouseLocation = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first
+        anchoredScreen = screen
+
+        guard let finalFrame = topCenterRect(width: width, height: height, screen: screen) else { return }
         setFrame(finalFrame, display: true)
         alphaValue = 1.0
         orderFrontRegardless()
     }
 
-    /// Updates panel dimensions cleanly while keeping the top edge anchored rock-steady.
+    /// Updates panel dimensions cleanly while keeping the top edge anchored rock-steady on the initial screen.
     func resizeTopCenter(width: CGFloat, height: CGFloat, animated: Bool = true) {
         visibilityGeneration &+= 1
         guard abs(width - lastWidth) > 2 || abs(height - lastHeight) > 2 else {
@@ -72,7 +94,17 @@ final class FloatingHUDPanel: NSPanel {
         lastWidth = width
         lastHeight = height
 
-        guard let targetFrame = topCenterRect(width: width, height: height) else { return }
+        let targetFrame: NSRect
+        if userDraggedFrame {
+            // Keep top-center of user's dragged position steady instead of snapping back
+            let newX = round(frame.midX - width / 2.0)
+            let newY = round(frame.maxY - height)
+            targetFrame = NSRect(x: newX, y: newY, width: width, height: height)
+        } else if let computed = topCenterRect(width: width, height: height, screen: anchoredScreen) {
+            targetFrame = computed
+        } else {
+            return
+        }
 
         if animated && isVisible {
             NSAnimationContext.runAnimationGroup { ctx in

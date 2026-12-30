@@ -16,7 +16,7 @@ struct SiaEntryPoint {
 }
 
 @MainActor
-final class SiaAppDelegate: NSObject, NSApplicationDelegate {
+final class SiaAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var settingsWindow: NSWindow?
@@ -62,11 +62,11 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Reflect real macOS Login Item status in settings
+        // Reflect real macOS Login Item status bidirectionally in settings
         if Bundle.main.bundleIdentifier != nil {
-            let status = SMAppService.mainApp.status
-            if status == .enabled && !settings.launchAtLogin {
-                settings.launchAtLogin = true
+            let isEnabled = (SMAppService.mainApp.status == .enabled)
+            if settings.launchAtLogin != isEnabled {
+                settings.launchAtLogin = isEnabled
             }
         }
 
@@ -179,6 +179,7 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.appearance = NSAppearance(named: .darkAqua)
         let hostingController = NSHostingController(
             rootView: MenuBarPopoverView(
@@ -272,6 +273,14 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         return symbol
     }
 
+    func popoverWillShow(_ notification: Notification) {
+        coordinator.isMenuPopoverOpen = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        coordinator.isMenuPopoverOpen = false
+    }
+
     @objc private func togglePopover(_ sender: Any?) {
         guard let button = statusItem?.button, let popover else { return }
         if popover.isShown {
@@ -279,6 +288,7 @@ final class SiaAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             permissions.refresh()
             Task { await coordinator.brain.refreshOllamaStatus() }
+            coordinator.isMenuPopoverOpen = true
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }

@@ -99,6 +99,9 @@ final class PermissionsManager: ObservableObject {
         do {
             let granted = try await store.requestFullAccessToEvents()
             calendarGranted = granted
+            if granted {
+                AppleEcosystemService.shared.resetEventStore()
+            }
             return granted
         } catch {
             refresh()
@@ -112,6 +115,9 @@ final class PermissionsManager: ObservableObject {
         do {
             let granted = try await store.requestFullAccessToReminders()
             remindersGranted = granted
+            if granted {
+                AppleEcosystemService.shared.resetEventStore()
+            }
             return granted
         } catch {
             refresh()

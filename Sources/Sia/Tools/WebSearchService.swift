@@ -130,7 +130,7 @@ final class WebSearchService: @unchecked Sendable {
             return nil
         }
         let patterns = [
-            #"(?i)(?:weather|temperature|forecast|raining|hot|cold)\s+(?:in|at|for|of)\s+([a-zA-Z\s,.-]{2,40}?)(?:\s+(?:today|tomorrow|now|right now|this week)|\?|$)"#,
+            #"(?i)(?:weather|temperature|forecast|raining|hot|cold)(?:\s+like)?\s+(?:in|at|for|of)\s+([a-zA-Z\s,.-]{2,40}?)(?:\s+(?:today|tomorrow|now|right now|this week)|\?|$)"#,
             #"(?i)^([a-zA-Z\s.-]{2,35}?)\s+(?:weather|temperature|forecast)(?:\s+today|\s+now|\?|$)"#
         ]
         for pat in patterns {

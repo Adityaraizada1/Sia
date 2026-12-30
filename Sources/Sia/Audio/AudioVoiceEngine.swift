@@ -258,8 +258,9 @@ final class AudioVoiceEngine: ObservableObject {
     func finishPushToTalkAndSubmit() {
         guard case .activeListening = mode else { return }
         let captured = currentActiveUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedToken = sessionToken
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionToken == expectedToken, case .activeListening = self.mode else { return }
             let latest = self.currentActiveUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
             let finalPrompt = latest.isEmpty ? captured : latest
             self.finalizeActiveUtterance(finalPrompt)
@@ -540,6 +541,13 @@ final class AudioVoiceEngine: ObservableObject {
                         self.consecutiveStandbyErrors += 1
                         let backoff = min(1.0, 0.12 * Double(self.consecutiveStandbyErrors))
                         self.scheduleStandbyRestart(after: backoff)
+                    } else if case .bargeInMonitor = self.mode {
+                        // Auto-recover barge-in monitor after silence/no-speech errors (e.g., 1110)
+                        let expectedToken = token
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+                            guard let self, self.sessionToken == expectedToken, case .bargeInMonitor = self.mode else { return }
+                            self.startBargeInMonitor()
+                        }
                     } else if case .activeListening = self.mode {
                         let trimmed = self.currentActiveUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
@@ -687,12 +695,17 @@ final class AudioVoiceEngine: ObservableObject {
             guard !norm.isEmpty else { return }
 
             // Explicit dismiss / stop commands close Sia immediately instead of re-entering listening!
-            let dismissKeywords = ["stop", "cancel", "close", "dismiss", "quiet", "shut up", "never mind", "nevermind", "goodbye", "bye", "thanks", "thank you"]
+            // Keep phrases specific enough so Sia's own spoken reply bleeding into the mic won't self-dismiss.
+            let dismissPhrases = [
+                "stop talking", "stop listening", "stop sia", "cancel sia", "close popup",
+                "close pop up", "close sia", "dismiss sia", "be quiet", "shut up",
+                "never mind", "nevermind", "goodbye sia", "bye sia", "thank you sia", "thanks sia"
+            ]
+            let exactSingleWordDismiss: Set<String> = ["stop", "cancel", "quiet", "dismiss", "bye", "goodbye"]
             let words = norm.split(separator: " ").map(String.init)
-            if dismissKeywords.contains(where: { kw in
-                if kw.contains(" ") { return norm.contains(kw) }
-                return words.contains(kw)
-            }) {
+            let matchedDismiss = (words.count <= 2 && words.contains(where: { exactSingleWordDismiss.contains($0) })) ||
+                dismissPhrases.contains(where: { norm.contains($0) })
+            if matchedDismiss {
                 teardownRecognitionOnly()
                 mode = .stopped
                 onBargeInDetected?(nil, true)

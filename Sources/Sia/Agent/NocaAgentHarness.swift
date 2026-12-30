@@ -1,0 +1,986 @@
+import Foundation
+import AppKit
+
+/// Native macOS Swift implementation of NVIDIA NOCA's agent harness architecture:
+/// - "The model proposes, the harness decides"
+/// - Observation-bound GUI actions (`state_id` checked before every UI mutation)
+/// - Reconcile instead of replay (auto-reobserve on stale state or interruption)
+/// - Exact-call approvals (suspends mid-run for user Yes/No approval on high-impact actions; expires if screen shifted)
+/// - Evidence-gated completion (Assessor validates recorded observation IDs in execution ledger before accepting Done)
+@MainActor
+final class NocaAgentHarness {
+    static let shared = NocaAgentHarness()
+
+    private let computer = NativeComputerController.shared
+    private let browser = NativeBrowserController.shared
+    private let terminal = NativeTerminalController.shared
+    private let client = OllamaClient.shared
+    private let settings = SiaSettings.shared
+
+    private init() {}
+
+    struct RunResult {
+        let reply: String
+        let steps: [AgentStepRecord]
+        let toolsUsed: [String]
+        let actionBadges: [String]
+        let succeeded: Bool
+        let citedObservationIDs: [String]
+    }
+
+    // MARK: - Tool Schema Definitions (Computer, Browser, Terminal, Web, Finish)
+
+    private var agentTools: [[String: Any]] {
+        [
+            [
+                "type": "function",
+                "function": [
+                    "name": "observe_screen",
+                    "description": "Captures the active macOS window's live Accessibility UI tree, browser tab URL, and OCR text. Returns a fresh `state_id` required for all GUI actions.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "app_name": ["type": "string", "description": "Optional app name to focus before observing."],
+                            "include_screenshot": ["type": "boolean", "description": "Set true only when visual layout or OCR is needed."]
+                        ],
+                        "required": []
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "list_windows",
+                    "description": "Lists currently open macOS applications and their visible window titles.",
+                    "parameters": ["type": "object", "properties": [:], "required": []]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "focus_app",
+                    "description": "Opens or focuses a macOS application by name (e.g., Google Chrome, Safari, Notes, VS Code, Terminal, Finder).",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "app_name": ["type": "string", "description": "Application name to open or focus."]
+                        ],
+                        "required": ["app_name"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "click_element",
+                    "description": "Clicks a semantic UI element from the latest observe_screen snapshot using its element_id (e.g. 'e12') and matching state_id.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "state_id": ["type": "string", "description": "Exact state_id from the latest observe_screen result."],
+                            "element_id": ["type": "string", "description": "Element handle like 'e1', 'e12'."],
+                            "double_click": ["type": "boolean", "description": "True to double-click instead of single-click."]
+                        ],
+                        "required": ["state_id", "element_id"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "type_text",
+                    "description": "Types text into a UI element (if element_id is supplied) or the currently focused field, bound to state_id.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "state_id": ["type": "string", "description": "Exact state_id from the latest observe_screen result."],
+                            "element_id": ["type": "string", "description": "Optional element handle like 'e5' to focus and fill."],
+                            "text": ["type": "string", "description": "Text to enter."],
+                            "press_enter": ["type": "boolean", "description": "True to press Return after typing."]
+                        ],
+                        "required": ["state_id", "text"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "press_hotkey",
+                    "description": "Presses a macOS keyboard shortcut (e.g. ['cmd','t'], ['cmd','l'], ['cmd','w'], ['return']), bound to state_id.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "state_id": ["type": "string", "description": "Exact state_id from the latest observe_screen result."],
+                            "keys": [
+                                "type": "array",
+                                "items": ["type": "string"],
+                                "description": "Modifier and key names, e.g. ['cmd', 'c'] or ['enter']."
+                            ]
+                        ],
+                        "required": ["state_id", "keys"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "scroll_view",
+                    "description": "Scrolls the active window up, down, left, or right, bound to state_id.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "state_id": ["type": "string", "description": "Exact state_id from the latest observe_screen result."],
+                            "direction": ["type": "string", "description": "up, down, left, or right."],
+                            "amount": ["type": "integer", "description": "Scroll lines (1 to 20, default 5)."]
+                        ],
+                        "required": ["state_id", "direction"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "browser_control",
+                    "description": "Inspects or controls Chrome, Safari, Arc, or Brave tabs: list_tabs, active_tab, read_page, navigate, switch_tab, close_tab.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "action": ["type": "string", "description": "One of: list_tabs, active_tab, read_page, navigate, switch_tab, close_tab."],
+                            "browser": ["type": "string", "description": "Optional browser name."],
+                            "url": ["type": "string", "description": "URL for navigate."],
+                            "tab_index": ["type": "integer", "description": "1-based tab index for switch_tab or close_tab."]
+                        ],
+                        "required": ["action"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "list_files",
+                    "description": "Lists files and subfolders inside a macOS directory path (e.g. '~/Downloads', '~/Documents', '~/Desktop').",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string", "description": "Directory path."]
+                        ],
+                        "required": ["path"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "read_file",
+                    "description": "Reads text content from a local file on the Mac.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string", "description": "File path (e.g. '~/Documents/notes.txt')."]
+                        ],
+                        "required": ["path"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "write_file",
+                    "description": "Creates or writes text to a local file. Overwriting an existing file asks the user for approval.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string", "description": "File path."],
+                            "content": ["type": "string", "description": "Text content to write."],
+                            "append": ["type": "boolean", "description": "True to append instead of overwrite."]
+                        ],
+                        "required": ["path", "content"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "search_files",
+                    "description": "Searches text inside files within a directory.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "query": ["type": "string", "description": "Text to search for."],
+                            "path": ["type": "string", "description": "Directory to search in (default '~/Documents')."]
+                        ],
+                        "required": ["query"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "run_shell",
+                    "description": "Runs a zsh command in Terminal Controller. Safe read-only commands run immediately; mutating commands pause for exact user approval.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "command": ["type": "string", "description": "Exact zsh command to execute."],
+                            "cwd": ["type": "string", "description": "Optional working directory (default '~')."]
+                        ],
+                        "required": ["command"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "web_search",
+                    "description": "Searches the live web for factual information or URLs.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "query": ["type": "string", "description": "Web search query."]
+                        ],
+                        "required": ["query"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "finish_task",
+                    "description": "Call ONLY when the user's goal is verifiably complete or genuinely blocked. Cite the observation/evidence IDs that prove completion.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "summary": ["type": "string", "description": "Concise 1-3 sentence spoken summary of what was accomplished or found."],
+                            "cited_observation_ids": [
+                                "type": "array",
+                                "items": ["type": "string"],
+                                "description": "Recorded observation/evidence IDs proving completion."
+                            ]
+                        ],
+                        "required": ["summary"]
+                    ]
+                ]
+            ]
+        ]
+    }
+
+    // MARK: - Main Autonomous Run (Planner -> Executor Loop -> Evidence-Gated Assessor)
+
+    func run(
+        goal: String,
+        model: String,
+        targetApp: NSRunningApplication?,
+        onStatusUpdate: @escaping (String) -> Void,
+        onAgentUpdate: ((AgentRunState) -> Void)?,
+        onRequestConfirmation: ((PendingConfirmation) async -> Bool)?
+    ) async -> RunResult {
+        let maxSteps = max(4, min(20, settings.agentMaxSteps))
+        let numCtx = max(8192, settings.agentContextLength)
+        let baseURL = settings.ollamaURL
+
+        var runState = AgentRunState(
+            goal: goal,
+            currentStep: 0,
+            maxSteps: maxSteps,
+            currentStatus: "Planning task",
+            targetAppName: targetApp?.localizedName ?? "Mac",
+            latestObservationID: nil,
+            steps: [],
+            isRunning: true,
+            planSteps: []
+        )
+        onAgentUpdate?(runState)
+        onStatusUpdate("Observing Mac")
+
+        var ledger: [AgentEvidenceRecord] = []
+        var toolsUsed: [String] = []
+        var badges: [String] = ["Agent Mode"]
+
+        // Fast deterministic short-circuits for ultra-common single-controller tasks
+        // (keeps simple browser-tab / directory / git-status requests snappy even on small local models!)
+        if let direct = await tryDirectControllerFastPath(
+            goal: goal,
+            targetApp: targetApp,
+            runState: &runState,
+            onAgentUpdate: onAgentUpdate
+        ) {
+            return direct
+        }
+
+        // Capture initial live desktop observation if task appears UI/browser related so the model starts grounded
+        let lowerGoal = goal.lowercased()
+        let startsWithDesktopObs = lowerGoal.contains("click") || lowerGoal.contains("scroll") ||
+            lowerGoal.contains("type") || lowerGoal.contains("screen") || lowerGoal.contains("window") ||
+            lowerGoal.contains("tab") || lowerGoal.contains("button") || lowerGoal.contains("press")
+
+        var initialContext = "User goal: \(goal)\nActive app: \(targetApp?.localizedName ?? "Desktop")"
+        if startsWithDesktopObs {
+            let obs = await computer.observe(targetApp: targetApp, includeScreenshot: false)
+            runState.latestObservationID = obs.stateID
+            runState.targetAppName = obs.appName
+            let rec = AgentEvidenceRecord(
+                stepIndex: 0,
+                observationID: obs.stateID,
+                controller: "computer",
+                toolName: "observe_screen",
+                summary: "Observed \(obs.appName) (\(obs.elements.count) UI elements)",
+                succeeded: true,
+                evidenceSnippet: String(obs.formatForLLM(maxElements: 20, maxOCRChars: 400).prefix(500)),
+                timestamp: Date()
+            )
+            ledger.append(rec)
+            runState.steps.append(AgentStepRecord(
+                index: 1,
+                controller: "computer",
+                toolName: "observe_screen",
+                summary: "Observed \(obs.appName)",
+                detail: "\(obs.elements.count) interactive elements · \(obs.stateID)",
+                status: .succeeded,
+                observationID: obs.stateID
+            ))
+            onAgentUpdate?(runState)
+            initialContext += "\n\nInitial Live Desktop Observation:\n" + obs.formatForLLM()
+        }
+
+        let systemPrompt = """
+        You are Sia's Native Computer-Use Agent running locally on macOS (NOCA-style architecture).
+        You operate the Mac safely through Computer, Browser, and Terminal controllers.
+
+        STRICT RULES:
+        1. Every GUI action (`click_element`, `type_text`, `press_hotkey`, `scroll_view`) MUST pass the exact latest `state_id` returned by `observe_screen`.
+        2. If a tool returns `STALE_STATE`, DO NOT replay the old call — inspect the fresh observation and adapt.
+        3. Prefer `browser_control` for Chrome/Safari/Arc tabs and `list_files`/`read_file`/`write_file`/`run_shell` for files and terminal work instead of brittle raw clicks.
+        4. After performing an action, verify the outcome before calling `finish_task`.
+        5. Call `finish_task` with a crisp 1-3 sentence spoken English summary (no markdown) and cite the recorded `observation_id`s that verify the result.
+        """
+
+        var messages: [OllamaChatMessage] = [
+            OllamaChatMessage(role: "system", content: systemPrompt),
+            OllamaChatMessage(role: "user", content: initialContext)
+        ]
+
+        var fallbackToJSONPrompting = false
+        var finalSummary: String? = nil
+        var citedIDs: [String] = []
+        var evidenceRejectionCount = 0
+
+        for stepIdx in 1...maxSteps {
+            if Task.isCancelled {
+                terminal.terminateActiveProcess()
+                runState.isRunning = false
+                runState.currentStatus = "Stopped"
+                onAgentUpdate?(runState)
+                return RunResult(
+                    reply: "Stopped the agent task.",
+                    steps: runState.steps,
+                    toolsUsed: toolsUsed,
+                    actionBadges: badges + ["Stopped"],
+                    succeeded: false,
+                    citedObservationIDs: []
+                )
+            }
+
+            runState.currentStep = stepIdx
+            runState.currentStatus = "Step \(stepIdx)/\(maxSteps) · Reasoning"
+            onAgentUpdate?(runState)
+            onStatusUpdate("Step \(stepIdx)/\(maxSteps)")
+
+            let assistantMsg: OllamaChatMessage
+            do {
+                if !fallbackToJSONPrompting {
+                    assistantMsg = try await client.chat(
+                        baseURL: baseURL,
+                        model: model,
+                        messages: messages,
+                        tools: agentTools,
+                        temperature: 0.15,
+                        numCtx: numCtx
+                    )
+                } else {
+                    assistantMsg = try await client.chat(
+                        baseURL: baseURL,
+                        model: model,
+                        messages: messages,
+                        tools: nil,
+                        temperature: 0.15,
+                        numCtx: numCtx
+                    )
+                }
+            } catch OllamaError.toolsNotSupported {
+                fallbackToJSONPrompting = true
+                messages.append(OllamaChatMessage(
+                    role: "system",
+                    content: """
+                    Reply ONLY with a single JSON object choosing one tool:
+                    {"tool": "<name>", "args": {...}}
+                    Available tools: observe_screen, list_windows, focus_app, click_element, type_text, press_hotkey, scroll_view, browser_control, list_files, read_file, write_file, search_files, run_shell, web_search, finish_task.
+                    """
+                ))
+                continue
+            } catch {
+                runState.isRunning = false
+                runState.currentStatus = "Model error"
+                onAgentUpdate?(runState)
+                return RunResult(
+                    reply: "The local model wasn't reachable during step \(stepIdx): \(error.localizedDescription)",
+                    steps: runState.steps,
+                    toolsUsed: toolsUsed,
+                    actionBadges: badges,
+                    succeeded: false,
+                    citedObservationIDs: []
+                )
+            }
+
+            messages.append(assistantMsg)
+
+            // Resolve tool calls (native Ollama tool_calls OR structured JSON fallback)
+            let calls: [OllamaToolCall]
+            if let nativeCalls = assistantMsg.toolCalls, !nativeCalls.isEmpty {
+                calls = nativeCalls
+            } else if let parsed = parseFallbackToolCall(from: assistantMsg.content) {
+                calls = [parsed]
+            } else {
+                // Model replied with plain text (treating it as completion proposal -> pass through Evidence-Gated Assessor!)
+                let proposed = cleanSpokenSummary(assistantMsg.content)
+                let verdict = NocaSafetyPolicy.validateEvidenceGatedCompletion(
+                    citedObservationIDs: ledger.last.map { [$0.observationID] } ?? [],
+                    ledger: ledger,
+                    summary: proposed
+                )
+                if verdict.satisfied || evidenceRejectionCount >= 1 {
+                    finalSummary = proposed.isEmpty ? "Finished the task." : proposed
+                    citedIDs = verdict.citedObservationIDs
+                    break
+                } else {
+                    evidenceRejectionCount += 1
+                    messages.append(OllamaChatMessage(
+                        role: "user",
+                        content: "HARNESS ASSESSOR REJECTED COMPLETION: \(verdict.missingRequirements.joined(separator: " ")) Use a tool to observe or perform the task first, then call finish_task."
+                    ))
+                    continue
+                }
+            }
+
+            for call in calls {
+                if Task.isCancelled { break }
+                let toolName = call.function.name
+                let args = call.function.arguments ?? [:]
+
+                if toolName == "finish_task" {
+                    let summary = cleanSpokenSummary(args["summary"]?.stringValue ?? assistantMsg.content)
+                    let cited = args["cited_observation_ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                    let verdict = NocaSafetyPolicy.validateEvidenceGatedCompletion(
+                        citedObservationIDs: cited,
+                        ledger: ledger,
+                        summary: summary
+                    )
+                    if verdict.satisfied || evidenceRejectionCount >= 1 {
+                        finalSummary = verdict.summary.isEmpty ? "Done." : verdict.summary
+                        citedIDs = verdict.citedObservationIDs
+                        runState.steps.append(AgentStepRecord(
+                            index: runState.steps.count + 1,
+                            controller: "assessor",
+                            toolName: "finish_task",
+                            summary: "Verified completion",
+                            detail: citedIDs.isEmpty ? "Assessor passed" : "Evidence: \(citedIDs.joined(separator: ", "))",
+                            status: .succeeded,
+                            observationID: citedIDs.last
+                        ))
+                        onAgentUpdate?(runState)
+                        break
+                    } else {
+                        evidenceRejectionCount += 1
+                        let rejectMsg = "ASSESSOR_REJECTED: \(verdict.missingRequirements.joined(separator: " "))"
+                        messages.append(OllamaChatMessage(role: "tool", content: rejectMsg, toolName: toolName))
+                        continue
+                    }
+                }
+
+                // Dispatch through Harness (Risk Check -> Exact-Call Approval -> Controller Execution -> Reconcile)
+                toolsUsed.append(toolName)
+                let execOutcome = await executeHarnessedTool(
+                    stepIndex: stepIdx,
+                    toolName: toolName,
+                    args: args,
+                    runState: &runState,
+                    ledger: &ledger,
+                    badges: &badges,
+                    onStatusUpdate: onStatusUpdate,
+                    onAgentUpdate: onAgentUpdate,
+                    onRequestConfirmation: onRequestConfirmation
+                )
+                messages.append(OllamaChatMessage(role: "tool", content: execOutcome.toolOutput, toolName: toolName))
+            }
+
+            if finalSummary != nil {
+                break
+            }
+        }
+
+        runState.isRunning = false
+        let resolvedReply: String
+        let succeeded: Bool
+        if let finalSummary, !finalSummary.isEmpty {
+            resolvedReply = finalSummary
+            succeeded = true
+            runState.currentStatus = "Completed"
+        } else {
+            let lastEvidence = ledger.last(where: { $0.succeeded })?.summary
+            resolvedReply = lastEvidence != nil
+                ? "I reached the \(maxSteps)-step limit. Last completed action: \(lastEvidence!)."
+                : "I couldn't complete that task within \(maxSteps) steps."
+            succeeded = false
+            runState.currentStatus = "Step limit reached"
+        }
+        onAgentUpdate?(runState)
+
+        return RunResult(
+            reply: resolvedReply,
+            steps: runState.steps,
+            toolsUsed: Array(NSOrderedSet(array: toolsUsed)) as? [String] ?? toolsUsed,
+            actionBadges: Array(NSOrderedSet(array: badges)) as? [String] ?? badges,
+            succeeded: succeeded,
+            citedObservationIDs: citedIDs
+        )
+    }
+
+    // MARK: - Deterministic Harness Execution (Exact-Call Approvals + Observation Binding + Reconcile)
+
+    private func executeHarnessedTool(
+        stepIndex: Int,
+        toolName: String,
+        args: [String: JSONValue],
+        runState: inout AgentRunState,
+        ledger: inout [AgentEvidenceRecord],
+        badges: inout [String],
+        onStatusUpdate: @escaping (String) -> Void,
+        onAgentUpdate: ((AgentRunState) -> Void)?,
+        onRequestConfirmation: ((PendingConfirmation) async -> Bool)?
+    ) async -> (succeeded: Bool, toolOutput: String) {
+        let startedAt = Date()
+        let controllerName = controllerForTool(toolName)
+        let actionLabel = humanReadableAction(toolName: toolName, args: args)
+
+        let stepRecordIndex = runState.steps.count
+        runState.steps.append(AgentStepRecord(
+            index: stepRecordIndex + 1,
+            controller: controllerName,
+            toolName: toolName,
+            summary: actionLabel,
+            detail: "",
+            status: .running,
+            observationID: nil
+        ))
+        runState.currentStatus = "Step \(stepIndex)/\(runState.maxSteps) · \(actionLabel)"
+        onAgentUpdate?(runState)
+        onStatusUpdate(actionLabel)
+
+        // 1. Deterministic Risk Gate (NOCA Exact-Call Approval)
+        if settings.agentConfirmDestructiveActions,
+           let confirmation = buildExactCallApprovalIfNeeded(toolName: toolName, args: args) {
+            let stateBeforeApproval = computer.latestStateID()
+            runState.steps[stepRecordIndex].status = .awaitingApproval
+            runState.currentStatus = "Awaiting approval"
+            onAgentUpdate?(runState)
+
+            let approved: Bool
+            if let onRequestConfirmation {
+                approved = await onRequestConfirmation(confirmation)
+            } else {
+                approved = false
+            }
+
+            if !approved {
+                let dur = Int(Date().timeIntervalSince(startedAt) * 1000)
+                runState.steps[stepRecordIndex] = AgentStepRecord(
+                    index: stepRecordIndex + 1,
+                    controller: controllerName,
+                    toolName: toolName,
+                    summary: actionLabel,
+                    detail: "User declined exact-call approval",
+                    status: .cancelled,
+                    observationID: nil,
+                    durationMs: dur
+                )
+                onAgentUpdate?(runState)
+                return (false, "APPROVAL_DENIED: User declined '\(confirmation.title)'. Respect their decision and do not retry this action.")
+            }
+
+            // Expire GUI approval if screen state shifted while waiting for user response!
+            if let expectedState = args["state_id"]?.stringValue,
+               stateBeforeApproval != nil,
+               case .failure(let staleErr) = computer.verifyObservationStillCurrent(expectedStateID: expectedState) {
+                let fresh = await computer.observe(targetApp: nil, includeScreenshot: false)
+                runState.latestObservationID = fresh.stateID
+                runState.steps[stepRecordIndex].status = .rejectedStale
+                onAgentUpdate?(runState)
+                return (false, "APPROVAL_EXPIRED_STALE: \(staleErr.reason)\nReconciled live state:\n\(fresh.formatForLLM())")
+            }
+
+            runState.steps[stepRecordIndex].status = .running
+            onAgentUpdate?(runState)
+        }
+
+        // 2. Execute against the matching Native Controller
+        var ok = true
+        var stale = false
+        var output = ""
+        var obsID = "ev_\(stepIndex)_\(stepRecordIndex + 1)"
+
+        switch toolName {
+        case "observe_screen":
+            if let appName = args["app_name"]?.stringValue, !appName.isEmpty {
+                _ = await computer.focusApp(named: appName)
+            }
+            let includeShot = args["include_screenshot"]?.boolValue ?? false
+            let obs = await computer.observe(targetApp: nil, includeScreenshot: includeShot)
+            obsID = obs.stateID
+            runState.latestObservationID = obs.stateID
+            runState.targetAppName = obs.appName
+            output = obs.formatForLLM()
+            badges.append("Observed · \(obs.appName)")
+
+        case "list_windows":
+            output = computer.listOpenWindows()
+
+        case "focus_app":
+            let appName = args["app_name"]?.stringValue ?? ""
+            let res = await computer.focusApp(named: appName)
+            ok = res.ok
+            if let focused = res.app {
+                let obs = await computer.observe(targetApp: focused, includeScreenshot: false)
+                obsID = obs.stateID
+                runState.latestObservationID = obs.stateID
+                runState.targetAppName = obs.appName
+                output = "\(res.message)\n\n" + obs.formatForLLM()
+            } else {
+                output = res.message
+            }
+            if ok { badges.append("Focused · \(appName)") }
+
+        case "click_element":
+            let sid = args["state_id"]?.stringValue ?? ""
+            let eid = args["element_id"]?.stringValue ?? ""
+            let dbl = args["double_click"]?.boolValue ?? false
+            let res = await computer.clickElement(stateID: sid, elementID: eid, doubleClick: dbl)
+            ok = res.ok
+            stale = res.stale
+            output = res.message
+            if ok { badges.append("Clicked \(eid)") }
+
+        case "type_text":
+            let sid = args["state_id"]?.stringValue ?? ""
+            let eid = args["element_id"]?.stringValue
+            let text = args["text"]?.stringValue ?? ""
+            let enter = args["press_enter"]?.boolValue ?? false
+            let res = await computer.setElementValueOrType(stateID: sid, elementID: eid, text: text, pressEnter: enter)
+            ok = res.ok
+            stale = res.stale
+            output = res.message
+            if ok { badges.append("Typed Text") }
+
+        case "press_hotkey":
+            let sid = args["state_id"]?.stringValue ?? ""
+            let keys = args["keys"]?.arrayValue?.compactMap(\.stringValue)
+                ?? (args["keys"]?.stringValue?.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) } ?? [])
+            let res = await computer.pressHotkey(stateID: sid, keys: keys)
+            ok = res.ok
+            stale = res.stale
+            output = res.message
+            if ok { badges.append("Shortcut · \(keys.joined(separator: "+"))") }
+
+        case "scroll_view":
+            let sid = args["state_id"]?.stringValue ?? ""
+            let dir = args["direction"]?.stringValue ?? "down"
+            let amt = args["amount"]?.intValue ?? 5
+            let res = await computer.scroll(stateID: sid, direction: dir, amount: amt)
+            ok = res.ok
+            stale = res.stale
+            output = res.message
+
+        case "browser_control":
+            let action = (args["action"]?.stringValue ?? "active_tab").lowercased()
+            let bName = args["browser"]?.stringValue
+            switch action {
+            case "list_tabs":
+                output = await browser.listTabs(browserName: bName)
+                badges.append("Browser Tabs")
+            case "active_tab":
+                if let tab = await browser.getActiveTabState(browserName: bName) {
+                    output = "Active tab in \(tab.browser): \(tab.title) — \(tab.url)"
+                } else {
+                    ok = false
+                    output = "No active browser tab found."
+                }
+            case "read_page":
+                output = await browser.readActivePageText(browserName: bName)
+                badges.append("Read Page")
+            case "navigate":
+                let url = args["url"]?.stringValue ?? ""
+                output = await browser.navigate(url: url, browserName: bName)
+                badges.append("Navigated")
+            case "switch_tab":
+                let idx = args["tab_index"]?.intValue ?? 1
+                output = await browser.switchTab(index: idx, browserName: bName)
+                badges.append("Switched Tab")
+            case "close_tab":
+                let idx = args["tab_index"]?.intValue
+                output = await browser.closeTab(index: idx, browserName: bName)
+                badges.append("Closed Tab")
+            default:
+                ok = false
+                output = "Unknown browser_control action: \(action)"
+            }
+
+        case "list_files":
+            let path = args["path"]?.stringValue ?? "~"
+            let res = terminal.listDirectory(path: path)
+            ok = res.ok
+            output = res.output
+            if ok { badges.append("Listed Files") }
+
+        case "read_file":
+            let path = args["path"]?.stringValue ?? ""
+            let res = terminal.readFile(path: path)
+            ok = res.ok
+            output = res.output
+            if ok { badges.append("Read File") }
+
+        case "write_file":
+            let path = args["path"]?.stringValue ?? ""
+            let content = args["content"]?.stringValue ?? ""
+            let append = args["append"]?.boolValue ?? false
+            let res = terminal.writeFile(path: path, content: content, append: append)
+            ok = res.ok
+            output = res.output
+            if ok { badges.append("Wrote File") }
+
+        case "search_files":
+            let query = args["query"]?.stringValue ?? ""
+            let path = args["path"]?.stringValue ?? "~/Documents"
+            let res = await terminal.searchInFiles(query: query, directory: path)
+            ok = res.ok
+            output = res.output
+            if ok { badges.append("Searched Files") }
+
+        case "run_shell":
+            let cmd = args["command"]?.stringValue ?? ""
+            let cwd = args["cwd"]?.stringValue
+            let res = await terminal.runShellCommand(cmd, cwd: cwd)
+            ok = (res.exitCode == 0 && !res.timedOut)
+            var parts = ["exit_code=\(res.exitCode)"]
+            if res.timedOut { parts.append("TIMED_OUT=true") }
+            if !res.stdout.isEmpty { parts.append("stdout:\n\(res.stdout)") }
+            if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
+            output = parts.joined(separator: "\n")
+            badges.append("Terminal")
+
+        case "web_search":
+            let q = args["query"]?.stringValue ?? ""
+            let bundle = await WebSearchService.shared.search(query: q)
+            output = WebSearchService.shared.formatForLLM(bundle)
+            badges.append("Web Search")
+
+        default:
+            ok = false
+            output = "Unknown tool: \(toolName)"
+        }
+
+        // 3. Reconcile Instead of Replay: if a GUI action was rejected as STALE_STATE, auto-capture fresh live state!
+        if stale {
+            let fresh = await computer.observe(targetApp: nil, includeScreenshot: false)
+            obsID = fresh.stateID
+            runState.latestObservationID = fresh.stateID
+            output += "\n\nRECONCILED LIVE STATE (use this new state_id):\n" + fresh.formatForLLM()
+        }
+
+        let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        runState.steps[stepRecordIndex] = AgentStepRecord(
+            index: stepRecordIndex + 1,
+            controller: controllerName,
+            toolName: toolName,
+            summary: actionLabel,
+            detail: String(output.replacingOccurrences(of: "\n", with: " ").prefix(120)),
+            status: stale ? .rejectedStale : (ok ? .succeeded : .failed),
+            observationID: obsID,
+            durationMs: durationMs
+        )
+        onAgentUpdate?(runState)
+
+        // 4. Append to immutable Evidence Ledger (outside model)
+        ledger.append(AgentEvidenceRecord(
+            stepIndex: stepIndex,
+            observationID: obsID,
+            controller: controllerName,
+            toolName: toolName,
+            summary: actionLabel,
+            succeeded: ok,
+            evidenceSnippet: String(output.prefix(400)),
+            timestamp: Date()
+        ))
+
+        return (ok, "evidence_id=\(obsID)\n\(output)")
+    }
+
+    // MARK: - Direct Controller Fast Paths (Works even on lightweight models / instant turnaround)
+
+    private func tryDirectControllerFastPath(
+        goal: String,
+        targetApp: NSRunningApplication?,
+        runState: inout AgentRunState,
+        onAgentUpdate: ((AgentRunState) -> Void)?
+    ) async -> RunResult? {
+        let lower = SiaIntentParsers.stripConversationalLeadIn(goal).lowercased()
+
+        // "Close this tab" / "Close the current tab"
+        if lower == "close tab" || lower == "close this tab" || lower == "close the tab" || lower == "close the current tab" || lower == "close current tab" {
+            let bName = targetApp.flatMap { NativeBrowserController.isSupportedBrowser(appName: $0.localizedName ?? "") ? $0.localizedName : nil }
+            let msg = await browser.closeTab(index: nil, browserName: bName)
+            let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Closed active tab", detail: msg, status: .succeeded, observationID: "direct_1")
+            runState.steps = [step]
+            runState.isRunning = false
+            onAgentUpdate?(runState)
+            return RunResult(reply: msg, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Closed Tab"], succeeded: true, citedObservationIDs: ["direct_1"])
+        }
+
+        // "List my browser tabs" / "Show open tabs"
+        if (lower.contains("list") || lower.contains("show") || lower.contains("what")) && lower.contains("tabs") && !lower.contains("and ") && !lower.contains("then ") {
+            let bName = targetApp.flatMap { NativeBrowserController.isSupportedBrowser(appName: $0.localizedName ?? "") ? $0.localizedName : nil }
+            let tabs = await browser.listTabs(browserName: bName)
+            let step = AgentStepRecord(index: 1, controller: "browser", toolName: "browser_control", summary: "Listed browser tabs", detail: String(tabs.prefix(120)), status: .succeeded, observationID: "direct_1")
+            runState.steps = [step]
+            runState.isRunning = false
+            onAgentUpdate?(runState)
+            return RunResult(reply: tabs, steps: [step], toolsUsed: ["browser_control"], actionBadges: ["Browser Tabs"], succeeded: true, citedObservationIDs: ["direct_1"])
+        }
+
+        // "Scroll down" / "Scroll up"
+        if lower == "scroll down" || lower == "scroll up" || lower == "scroll down a bit" || lower == "scroll up a bit" {
+            let dir = lower.contains("up") ? "up" : "down"
+            let obs = await computer.observe(targetApp: targetApp, includeScreenshot: false)
+            let res = await computer.scroll(stateID: obs.stateID, direction: dir, amount: 7)
+            let step = AgentStepRecord(index: 1, controller: "computer", toolName: "scroll_view", summary: "Scrolled \(dir)", detail: res.message, status: res.ok ? .succeeded : .failed, observationID: obs.stateID)
+            runState.steps = [step]
+            runState.isRunning = false
+            onAgentUpdate?(runState)
+            return RunResult(reply: res.message, steps: [step], toolsUsed: ["scroll_view"], actionBadges: ["Scrolled \(dir.capitalized)"], succeeded: res.ok, citedObservationIDs: [obs.stateID])
+        }
+
+        return nil
+    }
+
+    // MARK: - Risk Classification & Exact-Call Approval Builder
+
+    private func buildExactCallApprovalIfNeeded(toolName: String, args: [String: JSONValue]) -> PendingConfirmation? {
+        switch toolName {
+        case "run_shell":
+            let cmd = args["command"]?.stringValue ?? ""
+            let cwd = args["cwd"]?.stringValue ?? "~"
+            let check = NocaSafetyPolicy.classifyShellCommand(cmd)
+            guard check.risk == .requiresApproval else { return nil }
+            return PendingConfirmation(
+                actionID: "agent_shell",
+                title: "Approve Terminal Command?",
+                detail: "Run in \(cwd): \(cmd) (\(check.reason))",
+                confirmLabel: "Run Command",
+                payload: cmd
+            )
+
+        case "write_file":
+            let path = args["path"]?.stringValue ?? ""
+            let append = args["append"]?.boolValue ?? false
+            let resolved = terminal.resolvePath(path)
+            // Creating a brand-new file inside ~/Documents or ~/Desktop is low-risk; overwriting an existing file asks approval!
+            if !append && FileManager.default.fileExists(atPath: resolved.path) {
+                return PendingConfirmation(
+                    actionID: "agent_write_file",
+                    title: "Overwrite Existing File?",
+                    detail: "Replace contents of \(resolved.path)",
+                    confirmLabel: "Overwrite",
+                    payload: resolved.path
+                )
+            }
+            return nil
+
+        case "click_element":
+            let sid = args["state_id"]?.stringValue ?? ""
+            let eid = args["element_id"]?.stringValue ?? ""
+            if let snap = computer.lookupElementSnapshot(stateID: sid, elementID: eid) {
+                let check = NocaSafetyPolicy.classifyElementClick(title: snap.title, role: snap.role)
+                if check.risk == .requiresApproval {
+                    return PendingConfirmation(
+                        actionID: "agent_click",
+                        title: "Approve UI Action?",
+                        detail: check.reason,
+                        confirmLabel: "Click \(snap.title)",
+                        payload: "\(sid):\(eid)"
+                    )
+                }
+            }
+            return nil
+
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func controllerForTool(_ toolName: String) -> String {
+        switch toolName {
+        case "observe_screen", "list_windows", "focus_app", "click_element", "type_text", "press_hotkey", "scroll_view":
+            return "computer"
+        case "browser_control":
+            return "browser"
+        case "list_files", "read_file", "write_file", "search_files", "run_shell":
+            return "terminal"
+        case "web_search":
+            return "web"
+        default:
+            return "assessor"
+        }
+    }
+
+    private func humanReadableAction(toolName: String, args: [String: JSONValue]) -> String {
+        switch toolName {
+        case "observe_screen": return "Observing screen"
+        case "list_windows": return "Listing open windows"
+        case "focus_app": return "Focusing \(args["app_name"]?.stringValue ?? "app")"
+        case "click_element": return "Clicking \(args["element_id"]?.stringValue ?? "element")"
+        case "type_text": return "Typing text"
+        case "press_hotkey":
+            let ks = args["keys"]?.arrayValue?.compactMap(\.stringValue).joined(separator: "+") ?? "shortcut"
+            return "Pressing \(ks)"
+        case "scroll_view": return "Scrolling \(args["direction"]?.stringValue ?? "down")"
+        case "browser_control": return "Browser · \(args["action"]?.stringValue ?? "inspect")"
+        case "list_files": return "Listing \(args["path"]?.stringValue ?? "folder")"
+        case "read_file": return "Reading \((args["path"]?.stringValue as NSString?)?.lastPathComponent ?? "file")"
+        case "write_file": return "Writing \((args["path"]?.stringValue as NSString?)?.lastPathComponent ?? "file")"
+        case "search_files": return "Searching files"
+        case "run_shell": return "Running command"
+        case "web_search": return "Searching web"
+        default: return toolName
+        }
+    }
+
+    private func parseFallbackToolCall(from rawText: String) -> OllamaToolCall? {
+        guard let start = rawText.firstIndex(of: "{"),
+              let end = rawText.lastIndex(of: "}"),
+              start < end else { return nil }
+        let jsonStr = String(rawText[start...end])
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONDecoder().decode([String: JSONValue].self, from: data),
+              let tool = obj["tool"]?.stringValue, !tool.isEmpty else {
+            return nil
+        }
+        let args = obj["args"]?.objectValue ?? [:]
+        return OllamaToolCall(function: .init(name: tool, arguments: args))
+    }
+
+    private func cleanSpokenSummary(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

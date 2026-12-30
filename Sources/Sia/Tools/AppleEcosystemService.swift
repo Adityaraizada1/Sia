@@ -16,10 +16,17 @@ enum CalendarQueryRange {
 final class AppleEcosystemService {
     static let shared = AppleEcosystemService()
 
-    private let eventStore = EKEventStore()
+    private var eventStore = EKEventStore()
     private let permissions = PermissionsManager.shared
 
     private init() {}
+
+    /// Rebuilds/resets the long-lived EKEventStore after newly granted EventKit permissions
+    /// so calendars & reminders become immediately visible without restarting Sia.
+    func resetEventStore() {
+        eventStore.reset()
+        eventStore = EKEventStore()
+    }
 
     // MARK: - Apple Calendar
 
@@ -251,16 +258,24 @@ final class AppleEcosystemService {
         df.dateStyle = .short
         df.timeStyle = .short
         let entry = "[\(df.string(from: Date()))] \(text)"
-        let escaped = entry
+        let htmlEscaped = entry
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\n", with: "<br/>")
+        let escaped = htmlEscaped
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: " ")
 
         let script = """
         tell application "Notes"
             set targetName to "Sia Notes"
             if not (exists note targetName) then
-                make new note at folder "Notes" with properties {name:targetName, body:"<h1>Sia Notes</h1><p>\(escaped)</p>"}
+                try
+                    make new note at default folder of default account with properties {name:targetName, body:"<h1>Sia Notes</h1><p>\(escaped)</p>"}
+                on error
+                    make new note at folder 1 with properties {name:targetName, body:"<h1>Sia Notes</h1><p>\(escaped)</p>"}
+                end try
             else
                 set targetNote to note targetName
                 set body of targetNote to (body of targetNote) & "<p>\(escaped)</p>"

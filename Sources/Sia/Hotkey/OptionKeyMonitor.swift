@@ -44,11 +44,24 @@ final class OptionKeyMonitor {
     func start() {
         stop()
 
-        // Try global CGEvent tap (requires Accessibility permission for cross-app monitoring)
+        // Try active CGEvent tap first so ⌥+Space and HUD-dismiss Esc can be swallowed cleanly
+        // (prevents injecting non-breaking spaces or stray Esc into the user's focused app).
+        // Falls back to .listenOnly if active tap creation is restricted.
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
 
-        if let tap = CGEvent.tapCreate(
+        let createdTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(mask),
+            callback: { _, type, event, refcon in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let monitor = Unmanaged<OptionKeyMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                return monitor.handleCGEvent(type: type, event: event)
+            },
+            userInfo: refcon
+        ) ?? CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
@@ -59,7 +72,9 @@ final class OptionKeyMonitor {
                 return monitor.handleCGEvent(type: type, event: event)
             },
             userInfo: refcon
-        ) {
+        )
+
+        if let tap = createdTap {
             eventTap = tap
             runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             if let source = runLoopSource {
@@ -117,6 +132,7 @@ final class OptionKeyMonitor {
                 DispatchQueue.main.async { [weak self] in
                     self?.onEscapePressed?()
                 }
+                return nil
             }
             // Global ⌥ + Space triggers Spotlight-style Quick Type bar from anywhere on macOS!
             if keyCode == spaceKeyCode && isOptionDown && globalQuickTypeEnabledProvider() {
@@ -130,7 +146,7 @@ final class OptionKeyMonitor {
                     DispatchQueue.main.async { [weak self] in
                         self?.onQuickTypeSummon?()
                     }
-                    return Unmanaged.passUnretained(event)
+                    return nil
                 }
             }
             if isOptionDown {

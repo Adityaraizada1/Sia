@@ -48,6 +48,7 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
     private var prefetchedTasks: [Task<Data?, Never>] = []
     private var isStreamOpen: Bool = false
     private var isPlayingSentence: Bool = false
+    private var isStartingNeuralEngine: Bool = false
     private var queueDriverTask: Task<Void, Never>?
     private var playbackContinuation: CheckedContinuation<Void, Never>?
 
@@ -59,11 +60,19 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
     // MARK: - Local Kokoro-82M Daemon Lifecycle
 
     func startNeuralEngineIfInstalled() {
+        guard !isStartingNeuralEngine else { return }
+        isStartingNeuralEngine = true
         Task {
+            defer { self.isStartingNeuralEngine = false }
             if await checkNeuralHealth() {
                 neuralEngineReady = true
                 engineLabel = "Kokoro-82M Neural Voice"
                 return
+            }
+
+            if let existing = voiceServerProcess, existing.isRunning {
+                existing.terminate()
+                voiceServerProcess = nil
             }
 
             let fm = FileManager.default

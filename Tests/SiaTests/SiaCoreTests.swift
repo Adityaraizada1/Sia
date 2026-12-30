@@ -172,4 +172,120 @@ final class SiaCoreTests: XCTestCase {
             "llava:latest"
         )
     }
+
+    // MARK: - Bug-Fix Regression Tests
+
+    func testBugFixTimerAndReminderParsing() {
+        let coffee = SiaIntentParsers.parseTimerDurationAndLabel(from: "Set a timer for coffee for 5 minutes")
+        XCTAssertEqual(coffee?.seconds, 300)
+        XCTAssertEqual(coffee?.label, "coffee")
+
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Add a reminder to buy milk"),
+            .createReminder(title: "buy milk", dueDate: nil)
+        )
+        XCTAssertEqual(
+            SiaIntentParsers.parseAppleEcosystemIntent(from: "Mark buy milk reminder as done"),
+            .completeReminder(query: "buy milk")
+        )
+
+        // Selected-text editing of "this email" / "this code" should not be hijacked by Screen Vision
+        XCTAssertTrue(SiaIntentParsers.looksLikeSelectedTextQuery("Translate this code to Python"))
+        XCTAssertFalse(SiaIntentParsers.looksLikeScreenVisionQuery("Translate this code to Python"))
+    }
+
+    func testOllamaNullContentAndRecursiveJSONValueDecoding() throws {
+        let rawJSON = """
+        {
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "press_hotkey",
+                  "arguments": {
+                    "state_id": "obs_1_abcd1234",
+                    "keys": ["cmd", "t"],
+                    "meta": { "retry": false, "count": 2 }
+                  }
+                }
+              }
+            ]
+          },
+          "done": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(OllamaChatResponse.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded.message.content, "")
+        let call = try XCTUnwrap(decoded.message.toolCalls?.first)
+        XCTAssertEqual(call.function.name, "press_hotkey")
+        let keys = call.function.arguments?["keys"]?.arrayValue?.compactMap(\.stringValue)
+        XCTAssertEqual(keys, ["cmd", "t"])
+        let meta = call.function.arguments?["meta"]?.objectValue
+        XCTAssertEqual(meta?["retry"]?.boolValue, false)
+        XCTAssertEqual(meta?["count"]?.intValue, 2)
+    }
+
+    // MARK: - NOCA-Style Computer-Use Classifier & Safety Policy Tests
+
+    func testComputerUseTaskClassifier() {
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Click the Submit button"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("List my browser tabs"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Close the current tab"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Check git status in my project"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("List files in Downloads"))
+        XCTAssertTrue(SiaIntentParsers.looksLikeComputerUseTask("Scroll down"))
+
+        // Pure factual questions must stay out of Computer-Use Agent
+        XCTAssertFalse(SiaIntentParsers.looksLikeComputerUseTask("What is the capital of France?"))
+        XCTAssertFalse(SiaIntentParsers.looksLikeComputerUseTask("Who is the CEO of NVIDIA?"))
+    }
+
+    func testNocaShellRiskClassification() {
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("ls -la ~/Downloads").risk, .readOnly)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("git status").risk, .readOnly)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("git log -n 5").risk, .readOnly)
+
+        // Mutating, chained, piped, or destructive commands MUST require exact-call approval
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("rm -rf ~/Downloads/old").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("ls && rm foo.txt").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("echo hi > out.txt").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("git push origin main").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyShellCommand("find . -name '*.tmp' -delete").risk, .requiresApproval)
+    }
+
+    func testNocaUIElementRiskAndEvidenceGatedCompletion() {
+        XCTAssertEqual(NocaSafetyPolicy.classifyElementClick(title: "Send", role: "Button").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyElementClick(title: "Delete Account", role: "Button").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyElementClick(title: "Pay Now", role: "Button").risk, .requiresApproval)
+        XCTAssertEqual(NocaSafetyPolicy.classifyElementClick(title: "Settings", role: "Button").risk, .safeMutation)
+
+        // Evidence-gated completion rejects unverified completion with empty ledger
+        let rejected = NocaSafetyPolicy.validateEvidenceGatedCompletion(
+            citedObservationIDs: ["fake_obs"],
+            ledger: [],
+            summary: "All done!"
+        )
+        XCTAssertFalse(rejected.satisfied)
+
+        // Accepts completion citing a real recorded observation from the ledger
+        let evidence = AgentEvidenceRecord(
+            stepIndex: 1,
+            observationID: "obs_2_deadbeef",
+            controller: "computer",
+            toolName: "observe_screen",
+            summary: "Observed Chrome",
+            succeeded: true,
+            evidenceSnippet: "Tab closed",
+            timestamp: Date()
+        )
+        let accepted = NocaSafetyPolicy.validateEvidenceGatedCompletion(
+            citedObservationIDs: ["obs_2_deadbeef"],
+            ledger: [evidence],
+            summary: "Closed the requested tab."
+        )
+        XCTAssertTrue(accepted.satisfied)
+        XCTAssertEqual(accepted.citedObservationIDs, ["obs_2_deadbeef"])
+    }
 }

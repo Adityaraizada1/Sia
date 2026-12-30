@@ -1,14 +1,27 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import ScreenCaptureKit
 import Vision
+
+struct ScreenOCRLine: Equatable, Codable {
+    let text: String
+    /// Normalized top-left coordinates (0...1) within the captured image/window.
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
 
 struct ScreenVisionContext {
     let appName: String
     let windowTitle: String
     let jpegBase64: String?
     let ocrText: String
+    let ocrLines: [ScreenOCRLine]
+    let capturedFrame: CGRect
     let permissionDenied: Bool
 }
 
@@ -30,6 +43,7 @@ final class ScreenVisionService: @unchecked Sendable {
 
         var capturedImage: CGImage?
         var windowTitle = ""
+        var capturedFrame = CGRect.zero
 
         // Primary path: try native macOS ScreenCaptureKit DIRECTLY!
         // NOTE: Do NOT early-abort on CGPreflightScreenCaptureAccess(), because macOS 15+ caches
@@ -37,43 +51,56 @@ final class ScreenVisionService: @unchecked Sendable {
         if let scResult = await captureWithScreenCaptureKit(targetPID: targetApp?.processIdentifier, fullScreen: fullScreen) {
             capturedImage = scResult.image
             windowTitle = scResult.windowTitle
+            capturedFrame = scResult.frame
         }
 
-        // Fallback path: macOS screencapture CLI to a private temp file (deleted immediately)
+        // Fallback path: macOS screencapture CLI on a detached background thread (never blocks cooperative pool)
         if capturedImage == nil {
-            capturedImage = captureWithScreencaptureFallback()
+            capturedImage = await Task.detached(priority: .userInitiated) {
+                self.captureWithScreencaptureFallback()
+            }.value
+            if let screen = await MainActor.run(body: { NSScreen.main?.frame }) {
+                capturedFrame = screen
+            }
         }
 
         guard var cgImage = capturedImage else {
-            // Do NOT fire a duplicate CGRequestScreenCaptureAccess() popup (ScreenCaptureKit already
-            // handles TCC prompting when needed). Simply report denial cleanly.
             return ScreenVisionContext(
                 appName: appName,
                 windowTitle: windowTitle,
                 jpegBase64: nil,
                 ocrText: "",
+                ocrLines: [],
+                capturedFrame: .zero,
                 permissionDenied: true
             )
         }
 
-        var ocrText = await runAppleVisionOCR(on: cgImage)
+        var ocrResult = await runAppleVisionOCR(on: cgImage)
         // If single-window capture hit a tiny/empty overlay window (< 24 chars OCR), retry full display once!
-        if !fullScreen && ocrText.count < 24,
+        if !fullScreen && ocrResult.text.count < 24,
            let fullResult = await captureWithScreenCaptureKit(targetPID: nil, fullScreen: true) {
             let fullOCR = await runAppleVisionOCR(on: fullResult.image)
-            if fullOCR.count > ocrText.count {
+            if fullOCR.text.count > ocrResult.text.count {
                 cgImage = fullResult.image
-                ocrText = fullOCR
+                ocrResult = fullOCR
+                windowTitle = fullResult.windowTitle
+                capturedFrame = fullResult.frame
             }
         }
 
-        let jpegB64 = encodeDownscaledJPEG(cgImage: cgImage, maxDimension: 1280, quality: 0.72)
+        let imageToEncode = cgImage
+        let jpegB64 = await Task.detached(priority: .userInitiated) {
+            self.encodeDownscaledJPEG(cgImage: imageToEncode, maxDimension: 1280, quality: 0.72)
+        }.value
 
         return ScreenVisionContext(
             appName: appName,
             windowTitle: windowTitle,
             jpegBase64: jpegB64,
-            ocrText: ocrText,
+            ocrText: ocrResult.text,
+            ocrLines: ocrResult.lines,
+            capturedFrame: capturedFrame,
             permissionDenied: false
         )
     }
@@ -83,13 +110,14 @@ final class ScreenVisionService: @unchecked Sendable {
     private func captureWithScreenCaptureKit(
         targetPID: pid_t?,
         fullScreen: Bool
-    ) async -> (image: CGImage, windowTitle: String)? {
+    ) async -> (image: CGImage, windowTitle: String, frame: CGRect)? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let siaPID = ProcessInfo.processInfo.processIdentifier
 
             let filter: SCContentFilter
             var capturedTitle = ""
+            var capturedRect = CGRect.zero
             var targetWidth = 1440
             var targetHeight = 900
 
@@ -113,11 +141,13 @@ final class ScreenVisionService: @unchecked Sendable {
                 if let window = candidates.first {
                     filter = SCContentFilter(desktopIndependentWindow: window)
                     capturedTitle = window.title ?? ""
+                    capturedRect = window.frame
                     targetWidth = max(400, Int(window.frame.width))
                     targetHeight = max(300, Int(window.frame.height))
                 } else if let display = content.displays.first {
                     let siaWindows = content.windows.filter { $0.owningApplication?.processID == siaPID }
                     filter = SCContentFilter(display: display, excludingWindows: siaWindows)
+                    capturedRect = display.frame
                     targetWidth = display.width
                     targetHeight = display.height
                 } else {
@@ -126,6 +156,7 @@ final class ScreenVisionService: @unchecked Sendable {
             } else if let display = content.displays.first {
                 let siaWindows = content.windows.filter { $0.owningApplication?.processID == siaPID }
                 filter = SCContentFilter(display: display, excludingWindows: siaWindows)
+                capturedRect = display.frame
                 targetWidth = display.width
                 targetHeight = display.height
             } else {
@@ -145,7 +176,7 @@ final class ScreenVisionService: @unchecked Sendable {
                 contentFilter: filter,
                 configuration: config
             )
-            return (image, capturedTitle)
+            return (image, capturedTitle, capturedRect)
         } catch {
             NSLog("[Sia Vision] ScreenCaptureKit note: %@", error.localizedDescription)
             return nil
@@ -180,7 +211,7 @@ final class ScreenVisionService: @unchecked Sendable {
 
     // MARK: - On-Device Apple Vision OCR
 
-    private func runAppleVisionOCR(on cgImage: CGImage) async -> String {
+    private func runAppleVisionOCR(on cgImage: CGImage) async -> (text: String, lines: [ScreenOCRLine]) {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let request = VNRecognizeTextRequest()
@@ -191,19 +222,32 @@ final class ScreenVisionService: @unchecked Sendable {
                 do {
                     try handler.perform([request])
                     let observations = request.results ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                    let joined = lines.joined(separator: "\n")
-                    // Cap OCR text to keep local LLM context crisp and fast
+                    var texts: [String] = []
+                    var ocrLines: [ScreenOCRLine] = []
+                    for obs in observations {
+                        guard let cand = obs.topCandidates(1).first?.string else { continue }
+                        texts.append(cand)
+                        let box = obs.boundingBox
+                        // Vision uses bottom-left origin; convert to standard top-left normalized coords
+                        ocrLines.append(ScreenOCRLine(
+                            text: cand,
+                            x: Double(box.origin.x),
+                            y: Double(1.0 - box.origin.y - box.height),
+                            width: Double(box.width),
+                            height: Double(box.height)
+                        ))
+                    }
+                    let joined = texts.joined(separator: "\n")
                     let trimmed = String(joined.prefix(4500)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(returning: trimmed)
+                    continuation.resume(returning: (trimmed, Array(ocrLines.prefix(120))))
                 } catch {
-                    continuation.resume(returning: "")
+                    continuation.resume(returning: ("", []))
                 }
             }
         }
     }
 
-    // MARK: - Image Compression for Multimodal Ollama
+    // MARK: - Thread-Safe Image Compression for Multimodal Ollama
 
     private func encodeDownscaledJPEG(cgImage: CGImage, maxDimension: CGFloat, quality: CGFloat) -> String? {
         let origW = CGFloat(cgImage.width)
@@ -211,34 +255,32 @@ final class ScreenVisionService: @unchecked Sendable {
         guard origW > 0, origH > 0 else { return nil }
 
         let scale = min(1.0, maxDimension / max(origW, origH))
-        let dstSize = NSSize(width: round(origW * scale), height: round(origH * scale))
+        let dstW = max(1, Int(round(origW * scale)))
+        let dstH = max(1, Int(round(origH * scale)))
 
-        let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(dstSize.width),
-            pixelsHigh: Int(dstSize.height),
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
             bytesPerRow: 0,
-            bitsPerPixel: 0
-        )
-        guard let rep else { return nil }
-
-        NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-            NSGraphicsContext.current = ctx
-            ctx.imageInterpolation = .high
-            let srcImg = NSImage(cgImage: cgImage, size: NSSize(width: origW, height: origH))
-            srcImg.draw(in: NSRect(origin: .zero, size: dstSize))
-        }
-        NSGraphicsContext.restoreGraphicsState()
-
-        guard let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else {
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
             return nil
         }
-        return jpegData.base64EncodedString()
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        guard let scaled = ctx.makeImage() else { return nil }
+
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(outData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, scaled, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (outData as Data).base64EncodedString()
     }
 }

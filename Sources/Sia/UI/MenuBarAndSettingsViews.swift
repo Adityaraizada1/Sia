@@ -19,7 +19,7 @@ struct MenuBarPopoverView: View {
                 MetalOrbView(
                     audioLevel: coordinator.phase.isActive ? 0.50 : 0.16,
                     mode: coordinator.phase.isActive ? coordinator.phase.shaderMode : 1.0,
-                    isActive: true
+                    isActive: coordinator.isMenuPopoverOpen
                 )
                 .frame(width: 34, height: 34)
 
@@ -567,6 +567,9 @@ struct SettingsView: View {
                             Text(m).tag(m)
                         }
                     }
+                    .onChange(of: settings.selectedModel) { _, _ in
+                        coordinator.brain.syncSelectedModel()
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Pull a fast local model for open-ended conversation:")
@@ -598,6 +601,17 @@ struct SettingsView: View {
                     }
                 }
                 Text("Ask “Look at my screen” or “What error is on my screen?”. Uses local vision models (like qwen2.5vl / gemma3) if installed, and always extracts crisp on-device Apple Vision OCR text.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Computer-Use Agent (NOCA-Style Harness)") {
+                Toggle("Enable multi-step Computer, Browser & Terminal Agent", isOn: $settings.computerUseAgentEnabled)
+                Toggle("Require Exact-Call Approval for risky shell, file & UI actions", isOn: $settings.agentConfirmDestructiveActions)
+                    .disabled(!settings.computerUseAgentEnabled)
+                Stepper("Max agent steps: \(settings.agentMaxSteps)", value: $settings.agentMaxSteps, in: 4...20)
+                    .disabled(!settings.computerUseAgentEnabled)
+                Text("Uses observation-bound Accessibility snapshots (state_id), live reconciliation, and evidence-gated completion to operate apps, browser tabs, files, and Terminal safely on your Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

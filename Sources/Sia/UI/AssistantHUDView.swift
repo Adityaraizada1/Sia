@@ -80,8 +80,11 @@ struct AssistantHUDView: View {
     @FocusState private var isQuickTypeFocused: Bool
 
     private var isExpanded: Bool {
+        if coordinator.pendingConfirmation != nil, coordinator.latestEntry != nil {
+            return true
+        }
         guard let entry = coordinator.latestEntry else { return false }
-        if entry.isCompactConfirmation && entry.snapshot == nil && entry.webResults.isEmpty {
+        if entry.isCompactConfirmation && entry.snapshot == nil && entry.webResults.isEmpty && entry.agentSteps.isEmpty {
             return false
         }
         return coordinator.phase == .speaking || !coordinator.showingCompactOnly
@@ -99,6 +102,8 @@ struct AssistantHUDView: View {
             return coordinator.synthesizer.isSpeaking ? max(0.08, coordinator.synthesizer.speakingLevel) : 0.03
         case .thinking:
             return 0.32
+        case .acting:
+            return 0.44
         case .error:
             return 0.20
         case .idle:
@@ -112,6 +117,8 @@ struct AssistantHUDView: View {
             return [Color(red: 0.22, green: 0.78, blue: 1.0), Color(red: 0.10, green: 0.48, blue: 0.98)]
         case .thinking:
             return [Color(red: 0.46, green: 0.66, blue: 1.0), Color(red: 0.36, green: 0.34, blue: 0.96)]
+        case .acting:
+            return [Color(red: 0.24, green: 0.90, blue: 0.76), Color(red: 0.14, green: 0.56, blue: 0.98)]
         case .speaking:
             return [Color(red: 0.16, green: 0.86, blue: 0.98), Color(red: 0.12, green: 0.56, blue: 0.98)]
         case .error:
@@ -127,6 +134,8 @@ struct AssistantHUDView: View {
             return hasSpokenText ? "listening-live" : "listening-idle"
         case .thinking(let s):
             return "thinking-\(s)"
+        case .acting(let s, let step, _):
+            return "acting-\(step)-\(s)"
         case .error(let m):
             return "error-\(m)"
         case .speaking:
@@ -240,6 +249,13 @@ struct AssistantHUDView: View {
                         .id("thinking-\(status)")
                         .transition(.opacity.combined(with: .offset(y: 2)))
 
+                case .acting(let status, _, _):
+                    ShimmerStatusText(text: status)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .id("acting-\(status)")
+                        .transition(.opacity.combined(with: .offset(y: 2)))
+
                 case .error(let msg):
                     Text(msg)
                         .font(.system(size: 12.5, weight: .medium, design: .rounded))
@@ -276,9 +292,28 @@ struct AssistantHUDView: View {
                 }
             }
 
-            // Trailing Indicator: Silky 60fps Voice Wave, Thinking Pulse, Checkmark Caption, or Hover Micro-Controls
+            // Trailing Indicator: Always-visible Stop button when acting, Voice Wave, Thinking Pulse, Checkmark, or Hover Controls
             Group {
-                if isHoveringHUD {
+                if case .acting = coordinator.phase {
+                    Button(action: {
+                        coordinator.stopActiveAgent()
+                        coordinator.dismissHUD()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text("Stop")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color(red: 0.90, green: 0.28, blue: 0.28).opacity(0.90)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop Agent (Esc)")
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                } else if isHoveringHUD {
                     HStack(spacing: 5) {
                         HUDCircleIconButton(systemName: "keyboard", size: 22, iconSize: 10) {
                             coordinator.summonTypingMode()
@@ -511,6 +546,10 @@ struct AssistantHUDView: View {
                         }
                     }
 
+                    if !entry.agentSteps.isEmpty {
+                        AgentTimelineWidget(steps: entry.agentSteps)
+                    }
+
                     if !entry.webResults.isEmpty {
                         WebResultsWidget(
                             results: entry.webResults,
@@ -526,7 +565,7 @@ struct AssistantHUDView: View {
                     }
                 }
             }
-            .frame(maxHeight: (entry.snapshot != nil || !entry.webResults.isEmpty) ? (showAllWebResults ? 360 : 280) : 165)
+            .frame(maxHeight: (entry.snapshot != nil || !entry.webResults.isEmpty || !entry.agentSteps.isEmpty) ? (showAllWebResults ? 360 : 280) : 165)
 
             // Destructive Action Confirmation Strip (Confirm / Cancel)
             if let confirmation = coordinator.pendingConfirmation {
@@ -1083,5 +1122,106 @@ private struct WebResultRow: View {
             withAnimation(.easeOut(duration: 0.14)) { hovered = h }
         }
         .help("Open \(item.displayDomain)")
+    }
+}
+
+// MARK: - NOCA-Style Computer-Use Agent Timeline Widget
+
+private struct AgentTimelineWidget: View {
+    let steps: [AgentStepRecord]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.24, green: 0.90, blue: 0.76))
+                Text("Agent Trajectory (\(steps.count) \(steps.count == 1 ? "step" : "steps"))")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.86))
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(steps) { step in
+                    HStack(alignment: .top, spacing: 7) {
+                        statusIcon(for: step.status)
+                            .frame(width: 13, height: 13)
+                            .padding(.top, 1.5)
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 5) {
+                                Text(step.summary)
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.94))
+                                    .lineLimit(1)
+                                Text(step.controller)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                                Spacer()
+                                if let ms = step.durationMs {
+                                    Text(ms >= 1000 ? String(format: "%.1fs", Double(ms) / 1000.0) : "\(ms)ms")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.42))
+                                }
+                            }
+                            if !step.detail.isEmpty {
+                                Text(step.detail)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.62))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                }
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color.white.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func statusIcon(for status: AgentStepStatus) -> some View {
+        switch status {
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+        case .awaitingApproval:
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.orange)
+        case .succeeded:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(red: 0.28, green: 0.90, blue: 0.66))
+        case .rejectedStale:
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.yellow)
+        case .failed:
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.42))
+        case .cancelled:
+            Image(systemName: "slash.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.5))
+        }
     }
 }
