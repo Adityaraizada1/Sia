@@ -4,10 +4,20 @@ import Speech
 import Combine
 
 /// Thread-safe bridge between the CoreAudio real-time tap thread and @MainActor recognition lifecycle.
+/// Simultaneously feeds Apple's live SFSpeechRecognizer (for zero-latency wake & live captions)
+/// AND captures clean mono Float32 PCM audio for NVIDIA Parakeet MLX transcription!
 private final class AudioTapBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var feedingEnabled: Bool = false
+
+    // Raw Float32 mono capture buffers for NVIDIA Parakeet STT
+    private var captureSampleRate: Int = 16000
+    private var isCapturingActive: Bool = false
+    private var activeSamples: [Float] = []
+    private var preRollSamples: [Float] = []
+    private let maxPreRollSeconds: Double = 2.6
+    private let maxActiveSeconds: Double = 25.0
 
     func setRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest?, feeding: Bool) {
         lock.lock()
@@ -22,9 +32,64 @@ private final class AudioTapBridge: @unchecked Sendable {
         lock.unlock()
     }
 
+    func beginActiveCapture(preservePreRoll: Bool) {
+        lock.lock()
+        if preservePreRoll {
+            activeSamples = preRollSamples
+        } else {
+            activeSamples.removeAll(keepingCapacity: true)
+        }
+        isCapturingActive = true
+        lock.unlock()
+    }
+
+    func stopAndDrainCapturedPCM() -> (data: Data, sampleRate: Int) {
+        lock.lock()
+        isCapturingActive = false
+        let samples = activeSamples
+        let sr = captureSampleRate
+        activeSamples.removeAll(keepingCapacity: true)
+        lock.unlock()
+
+        guard !samples.isEmpty else { return (Data(), sr) }
+        let byteCount = samples.count * MemoryLayout<Float>.size
+        let data = samples.withUnsafeBufferPointer { ptr -> Data in
+            guard let base = ptr.baseAddress else { return Data() }
+            return Data(bytes: base, count: byteCount)
+        }
+        return (data, sr)
+    }
+
+    func clearPreRoll() {
+        lock.lock()
+        preRollSamples.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
     func appendIfActive(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         let activeReq = feedingEnabled ? request : nil
+        let sr = Int(buffer.format.sampleRate.rounded())
+        if sr > 0 { captureSampleRate = sr }
+
+        if let ch0 = buffer.floatChannelData?[0] {
+            let count = Int(buffer.frameLength)
+            if count > 0 {
+                let slice = UnsafeBufferPointer(start: ch0, count: count)
+                if isCapturingActive {
+                    let maxCount = Int(Double(max(8000, captureSampleRate)) * maxActiveSeconds)
+                    if activeSamples.count < maxCount {
+                        activeSamples.append(contentsOf: slice)
+                    }
+                } else if feedingEnabled {
+                    preRollSamples.append(contentsOf: slice)
+                    let maxPre = Int(Double(max(8000, captureSampleRate)) * maxPreRollSeconds)
+                    if preRollSamples.count > maxPre {
+                        preRollSamples.removeFirst(preRollSamples.count - maxPre)
+                    }
+                }
+            }
+        }
         lock.unlock()
         activeReq?.append(buffer)
     }
@@ -185,6 +250,7 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         teardownRecognitionOnly()
+        tapBridge.clearPreRoll()
         mode = .wakeWordStandby
         liveTranscript = ""
         hasDetectedSpeech = false
@@ -216,6 +282,7 @@ final class AudioVoiceEngine: ObservableObject {
         }
 
         teardownRecognitionOnly()
+        tapBridge.beginActiveCapture(preservePreRoll: false)
         mode = .activeListening(pushToTalk: pushToTalk)
         hasDetectedSpeech = false
         currentActiveUtterance = ""
@@ -785,7 +852,8 @@ final class AudioVoiceEngine: ObservableObject {
             return
         }
 
-        // One-shot command ("Hey Sia open Spotify") — keep capturing smoothly!
+        // One-shot command ("Hey Sia open Spotify") — keep capturing smoothly with pre-roll for NVIDIA Parakeet!
+        tapBridge.beginActiveCapture(preservePreRoll: true)
         mode = .activeListening(pushToTalk: false)
         isOneShotFromWake = true
         wakeMatchedPrefixNormalized = match.prefixBeforeRemainder
@@ -877,12 +945,87 @@ final class AudioVoiceEngine: ObservableObject {
     }
 
     private func finalizeActiveUtterance(_ prompt: String) {
+        let wasOneShot = isOneShotFromWake
+        let captured = tapBridge.stopAndDrainCapturedPCM()
         teardownRecognitionOnly()
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+
+        let appleTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minSamples = Int(Double(max(8000, captured.sampleRate)) * 0.25)
+        let hasUsableAudio = captured.data.count >= (minSamples * MemoryLayout<Float>.size)
+
+        // Hybrid NVIDIA Parakeet MLX refinement:
+        // Apple STT gives instant 60fps captions & endpointing; NVIDIA Parakeet TDT 0.6B refines the final
+        // transcript locally on Apple Silicon Metal (~70ms) for dramatically higher accuracy on accents & commands!
+        if settings.useNvidiaParakeetSTT && hasUsableAudio {
+            let fallbackText = appleTrimmed
+            let wakeVariants = settings.wakePhraseVariants
+            let pcmData = captured.data
+            let sr = captured.sampleRate
+
+            Task { [weak self] in
+                guard let self else { return }
+                let refined = await Self.transcribeWithNvidiaParakeet(pcmFloat32: pcmData, sampleRate: sr)
+                var finalPrompt = fallbackText
+
+                if let rawParakeet = refined?.trimmingCharacters(in: .whitespacesAndNewlines), !rawParakeet.isEmpty {
+                    var candidate = rawParakeet
+                    if wasOneShot,
+                       let wakeMatch = SiaIntentParsers.matchWakePhrase(in: rawParakeet, variants: wakeVariants, preferLastOccurrence: false) {
+                        let rem = wakeMatch.remainder.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                        if !rem.isEmpty {
+                            candidate = rem
+                        }
+                    } else if !wasOneShot,
+                              let wakeMatch = SiaIntentParsers.matchWakePhrase(in: rawParakeet, variants: wakeVariants, preferLastOccurrence: false),
+                              wakeMatch.prefixBeforeRemainder.split(separator: " ").count <= 2,
+                              !wakeMatch.remainder.isEmpty {
+                        candidate = wakeMatch.remainder
+                    }
+                    candidate = candidate.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
+                    if !candidate.isEmpty {
+                        NSLog("[Sia STT] NVIDIA Parakeet refined: '%@' (Apple: '%@')", candidate, fallbackText)
+                        finalPrompt = candidate
+                        self.liveTranscript = candidate
+                    }
+                }
+
+                if finalPrompt.isEmpty {
+                    self.onActiveListeningCancelled?()
+                } else {
+                    self.onActiveTranscriptFinished?(finalPrompt)
+                }
+            }
+            return
+        }
+
+        if appleTrimmed.isEmpty {
             onActiveListeningCancelled?()
         } else {
-            onActiveTranscriptFinished?(trimmed)
+            onActiveTranscriptFinished?(appleTrimmed)
+        }
+    }
+
+    /// Calls Sia's local NVIDIA Parakeet MLX endpoint (`127.0.0.1:18421/transcribe`).
+    /// Returns `nil` cleanly if Parakeet isn't ready or times out so Apple STT seamlessly takes over.
+    private static func transcribeWithNvidiaParakeet(pcmFloat32: Data, sampleRate: Int) async -> String? {
+        guard let url = URL(string: "http://127.0.0.1:18421/transcribe") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("\(sampleRate)", forHTTPHeaderField: "X-Sample-Rate")
+        req.timeoutInterval = 2.5
+        req.httpBody = pcmFloat32
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let text = obj["text"] as? String else {
+                return nil
+            }
+            return text
+        } catch {
+            return nil
         }
     }
 

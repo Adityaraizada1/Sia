@@ -31,6 +31,9 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
     @Published private(set) var speakingLevel: Float = 0.0
     @Published private(set) var neuralEngineReady: Bool = false
     @Published private(set) var engineLabel: String = "Warming up Neural Voice..."
+    @Published private(set) var sttInstalled: Bool = false
+    @Published private(set) var sttEngineReady: Bool = false
+    @Published private(set) var sttEngineLabel: String = "Apple On-Device Speech"
 
     var onFinishedSpeaking: (() -> Void)?
 
@@ -111,6 +114,9 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
             proc.executableURL = URL(fileURLWithPath: "\(engineDir)/.venv/bin/python")
             proc.arguments = ["\(engineDir)/server.py"]
             proc.currentDirectoryURL = URL(fileURLWithPath: engineDir)
+            var env = ProcessInfo.processInfo.environment
+            env["SIA_STT_MODEL"] = settings.nvidiaParakeetModel
+            proc.environment = env
             // Use nullDevice instead of unread Pipe() so the OS pipe buffer can NEVER fill and deadlock Python!
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
@@ -128,10 +134,36 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
                 if await checkNeuralHealth() {
                     neuralEngineReady = true
                     engineLabel = "Kokoro-82M Neural Voice"
+                    pollParakeetWarmupIfNeeded()
                     return
                 }
             }
             engineLabel = "System Voice"
+        }
+    }
+
+    private func pollParakeetWarmupIfNeeded() {
+        Task {
+            for _ in 0..<45 {
+                if sttEngineReady || !sttInstalled { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                _ = await checkNeuralHealth()
+            }
+        }
+    }
+
+    func switchParakeetModel(_ modelID: String) {
+        guard let url = URL(string: "http://127.0.0.1:\(voiceServerPort)/stt/model") else { return }
+        Task {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 3.0
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["model": modelID])
+            _ = try? await URLSession.shared.data(for: req)
+            sttEngineReady = false
+            sttEngineLabel = "Loading NVIDIA Parakeet…"
+            pollParakeetWarmupIfNeeded()
         }
     }
 
@@ -148,9 +180,31 @@ final class VoiceSynthesizer: NSObject, ObservableObject, @preconcurrency AVSpee
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.0
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let installed = (obj["stt_installed"] as? Bool) ?? false
+                let ready = (obj["stt_ready"] as? Bool) ?? false
+                let loading = (obj["stt_loading"] as? Bool) ?? false
+                let model = (obj["stt_model"] as? String) ?? ""
+                let shortModel = model.contains("v3") ? "Parakeet TDT 0.6B v3" : "Parakeet TDT 0.6B v2"
+                self.sttInstalled = installed
+                self.sttEngineReady = ready
+                if !settings.useNvidiaParakeetSTT {
+                    self.sttEngineLabel = "Apple On-Device Speech"
+                } else if ready {
+                    self.sttEngineLabel = "NVIDIA \(shortModel) (MLX)"
+                } else if loading {
+                    self.sttEngineLabel = "Warming up NVIDIA Parakeet…"
+                } else if installed {
+                    self.sttEngineLabel = "NVIDIA Parakeet (Starting…)"
+                } else {
+                    self.sttEngineLabel = "Apple On-Device Speech"
+                }
+            }
+            return true
         } catch {
+            self.sttEngineReady = false
             return false
         }
     }

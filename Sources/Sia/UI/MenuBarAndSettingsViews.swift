@@ -28,7 +28,7 @@ struct MenuBarPopoverView: View {
                         Text("Sia")
                             .font(.system(size: 15.5, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
-                        Text("v2.2")
+                        Text("v2.3")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.cyan.opacity(0.9))
                             .padding(.horizontal, 5.5)
@@ -493,7 +493,7 @@ struct SettingsView: View {
                     Text("Sia")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("v2.2 · Local Mac AI")
+                    Text("v2.3 · Local Mac AI")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.48))
                 }
@@ -565,6 +565,15 @@ struct SettingsView: View {
                         .fill(coordinator.synthesizer.neuralEngineReady ? Color.cyan : .orange)
                         .frame(width: 6.5, height: 6.5)
                     Text(coordinator.synthesizer.engineLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(coordinator.synthesizer.sttEngineReady && settings.useNvidiaParakeetSTT ? Color(red: 0.46, green: 0.90, blue: 0.28) : .cyan.opacity(0.75))
+                        .frame(width: 6.5, height: 6.5)
+                    Text(coordinator.synthesizer.sttEngineLabel)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
@@ -794,6 +803,46 @@ struct SettingsView: View {
 
     private var voiceAndAudioSection: some View {
         VStack(spacing: 12) {
+            SettingsCard(title: "NVIDIA Parakeet Speech Recognition (Local Apple Silicon MLX)") {
+                HStack {
+                    Circle()
+                        .fill(coordinator.synthesizer.sttEngineReady && settings.useNvidiaParakeetSTT ? Color(red: 0.46, green: 0.90, blue: 0.28) : .orange)
+                        .frame(width: 8, height: 8)
+                    Text(coordinator.synthesizer.sttEngineLabel)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Button("Refresh") {
+                        Task { _ = await coordinator.synthesizer.checkNeuralHealth() }
+                    }
+                    .controlSize(.small)
+                }
+                cardDivider
+                SettingsToggleRow(
+                    title: "Use NVIDIA Parakeet TDT 0.6B for voice commands",
+                    subtitle: "Hybrid mode: Apple STT handles instant wake & live captions; NVIDIA Parakeet refines your final command on Apple Silicon MLX (~70ms) for much higher accuracy.",
+                    isOn: Binding(
+                        get: { settings.useNvidiaParakeetSTT },
+                        set: { newVal in
+                            settings.useNvidiaParakeetSTT = newVal
+                            Task { _ = await coordinator.synthesizer.checkNeuralHealth() }
+                        }
+                    )
+                )
+                cardDivider
+                Picker("Parakeet Model", selection: Binding(
+                    get: { settings.nvidiaParakeetModel },
+                    set: { newModel in
+                        settings.nvidiaParakeetModel = newModel
+                        coordinator.synthesizer.switchParakeetModel(newModel)
+                    }
+                )) {
+                    Text("NVIDIA Parakeet TDT 0.6B v2 (Best English)").tag("mlx-community/parakeet-tdt-0.6b-v2")
+                    Text("NVIDIA Parakeet TDT 0.6B v3 (Multilingual)").tag("mlx-community/parakeet-tdt-0.6b-v3")
+                }
+                .pickerStyle(.menu)
+                .disabled(!settings.useNvidiaParakeetSTT)
+            }
+
             SettingsCard(title: "Kokoro-82M Local Neural Voice") {
                 HStack {
                     Circle()

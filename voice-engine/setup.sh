@@ -15,14 +15,14 @@ if [ ! -x "$UV_BIN" ]; then
   UV_BIN="$(command -v uv || true)"
 fi
 
-echo "Setting up Kokoro-82M neural voice environment with $PYTHON_BIN..."
+echo "Setting up Kokoro-82M TTS + NVIDIA Parakeet MLX STT environment with $PYTHON_BIN..."
 if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
   "$UV_BIN" venv --python "$PYTHON_BIN" "$DIR/.venv" --allow-existing
-  "$UV_BIN" pip install --python "$DIR/.venv/bin/python" kokoro-onnx soundfile
+  "$UV_BIN" pip install --python "$DIR/.venv/bin/python" kokoro-onnx soundfile numpy parakeet-mlx
 else
   "$PYTHON_BIN" -m venv "$DIR/.venv"
   "$DIR/.venv/bin/pip" install --upgrade pip
-  "$DIR/.venv/bin/pip" install kokoro-onnx soundfile
+  "$DIR/.venv/bin/pip" install kokoro-onnx soundfile numpy parakeet-mlx
 fi
 
 MODEL_FILE="$MODELS_DIR/kokoro-v1.0.onnx"
@@ -38,4 +38,4 @@ if [ ! -f "$VOICES_FILE" ]; then
   curl -fL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" -o "$VOICES_FILE"
 fi
 
-echo "Kokoro-82M neural voice engine is ready!"
+echo "Kokoro-82M TTS + NVIDIA Parakeet MLX STT engine is ready!"

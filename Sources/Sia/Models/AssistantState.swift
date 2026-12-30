@@ -383,6 +383,13 @@ final class SiaSettings: ObservableObject {
     @Published var agentConfirmDestructiveActions: Bool {
         didSet { UserDefaults.standard.set(agentConfirmDestructiveActions, forKey: "sia.agentConfirmDestructiveActions") }
     }
+    /// Uses NVIDIA Parakeet TDT 0.6B (via local Apple Silicon MLX) to refine active voice commands for higher accuracy.
+    @Published var useNvidiaParakeetSTT: Bool {
+        didSet { UserDefaults.standard.set(useNvidiaParakeetSTT, forKey: "sia.useNvidiaParakeetSTT") }
+    }
+    @Published var nvidiaParakeetModel: String {
+        didSet { UserDefaults.standard.set(nvidiaParakeetModel, forKey: "sia.nvidiaParakeetModel") }
+    }
 
     private init() {
         let d = UserDefaults.standard
@@ -423,6 +430,8 @@ final class SiaSettings: ObservableObject {
         let storedCtx = d.object(forKey: "sia.agentContextLength") as? Int
         self.agentContextLength = storedCtx ?? 16384
         self.agentConfirmDestructiveActions = d.object(forKey: "sia.agentConfirmDestructiveActions") as? Bool ?? true
+        self.useNvidiaParakeetSTT = d.object(forKey: "sia.useNvidiaParakeetSTT") as? Bool ?? true
+        self.nvidiaParakeetModel = d.string(forKey: "sia.nvidiaParakeetModel") ?? "mlx-community/parakeet-tdt-0.6b-v2"
     }
 
     /// Extracted core AI name from wakePhrase (e.g. "hey sia" -> "sia").
